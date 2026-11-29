@@ -16,15 +16,16 @@ RUN_ATTEMPT ?= 1
 # in shell output, which would merge every release into a single line.
 MATRIX_CMD = $(MANIFEST) list-supported | python3 -c 'import json,sys; print("\n".join("{} {} {}".format(r["version"], r["branch"], r["sha256"]) for r in json.load(sys.stdin)))'
 
-.PHONY: all check build e2e test build-all e2e-all clean
+.PHONY: all check build e2e e2e-tls scan test build-all e2e-all clean
 
 all: check build
 
 check:
-	python3 -m py_compile scripts/manifest.py scripts/tags.py tests/smtp_sink.py
+	python3 -m py_compile scripts/manifest.py scripts/tags.py scripts/check-upstream.py tests/smtp_sink.py .github/scripts/matrix.py .github/scripts/check-pr-title.py
 	python3 scripts/manifest.py check
 	python3 scripts/tags.py --self-test
-	sh -n scripts/fetch-postfix.sh scripts/docker-entrypoint.sh scripts/e2e-for-version.sh tests/e2e.sh
+	python3 scripts/check-upstream.py --self-test
+	sh -n scripts/fetch-postfix.sh scripts/docker-entrypoint.sh scripts/e2e-for-version.sh scripts/scan.sh tests/e2e.sh tests/e2e-tls.sh .github/scripts/verify-postfix-upgrade.sh
 
 build:
 	DOCKER_BUILDKIT=1 docker build \
@@ -38,7 +39,13 @@ build:
 e2e:
 	tests/e2e.sh "$(IMAGE)"
 
-test: check build e2e
+e2e-tls:
+	tests/e2e-tls.sh "$(IMAGE)"
+
+scan:
+	scripts/scan.sh "$(IMAGE)"
+
+test: check build e2e e2e-tls scan
 
 # Build every supported release in both flavors. Tags come from tags.py and
 # stay SemVer-compatible; no mutable or branch-level dev aliases are added.
