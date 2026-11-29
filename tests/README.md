@@ -24,6 +24,8 @@ Optional inputs:
 | `DEV_IMAGE_TOOLS` | `tests/e2e.sh` | space-separated tool list (default `postconf postfix postqueue postsuper`) |
 | `SINK_PORT` / `SMTP_PORT` | `tests/e2e.sh` | host ports for the standard run (defaults 2525 / 2526) |
 | `HARD_SINK_PORT` / `HARD_SMTP_PORT` | `tests/e2e.sh` | host ports for the hardened run (defaults 2535 / 2536) |
+| `PERSIST_DEAD_SINK_PORT` / `PERSIST_SINK_PORT` / `PERSIST_SMTP_PORT` | `tests/e2e.sh` | host ports for the queued-mail persistence case (defaults 2545 / 2544 / 2543) |
+| `BAD_CONFIG_SMTP_PORT` | `tests/e2e.sh` | host port for the invalid-configuration case (default 2548) |
 | `TLS_SMTP_PORT` / `TLS_ENCRYPT_PORT` | `tests/e2e-tls.sh` | host ports for TLS tests (defaults 2546 / 2547) |
 | `IMAGE` | `scripts/scan.sh` | default scan target when no argument is given |
 | `SCAN_OUTPUT_DIR` | `scripts/scan.sh` | where SBOM and scan JSON are written |
@@ -39,13 +41,21 @@ read-only into the container, and never committed to this repository.
 - exact version from `postconf mail_version` matches `versions/postfix.json`;
 - `postfix check` passes with the test configuration mounted;
 - standard SMTP delivery to the Python sink (`tests/smtp_sink.py`);
-- open-relay rejection from a non-trusted client on the Docker bridge;
-- stdout logging (`maillog_file = /dev/stdout`);
-- graceful SIGTERM shutdown via `docker stop --time 10`, asserting the
-  container reports a handled stop, not a SIGKILL;
-- queue/data-volume restart with the same volumes and an empty queue;
+- open-relay rejection from a non-trusted client on the Docker bridge: the
+  Python heredoc is forwarded with `docker run -i`, `MAIL FROM` must return
+  250, and `RCPT TO` must return a permanent 5xx (a 554 is a tuple, not an
+  exception), so the test fails if the relay is open;
+- stdout logging (`maillog_file = /dev/stdout`) with no syslog socket mounted;
+- graceful SIGTERM shutdown via `docker stop --time 10`, asserting a handled
+  exit state (not 137/SIGKILL, not OOM-killed) and the orderly-stop log line;
+- queued-mail persistence: with the sink unavailable a uniquely addressed
+  message is queued, Postfix is stopped, then restarted on the same queue/data
+  volumes with a working sink; `postqueue -f` must deliver it and drain the
+  queue;
+- invalid configuration fail-fast: a main.cf with `inet_protocols = bogus`
+  must exit non-zero with a fatal error before SMTP is reachable;
 - hardened run (details below) repeating delivery, postdrop injection,
-  relay rejection and restart;
+  relay rejection and a restart smoke check;
 - optional dev-image tool assertions.
 
 `tests/e2e-tls.sh`:
@@ -53,12 +63,25 @@ read-only into the container, and never committed to this repository.
 - generates a self-signed RSA certificate with `openssl`, mounts it at
   `/etc/postfix/tls` read-only and grants the `postfix` group access to the
   private key (`root:postfix`, mode 0640);
-- asserts opportunistic STARTTLS is advertised on port 25, completes a
-  TLS 1.2/1.3 handshake trusting only the generated certificate, and does not
-  re-offer STARTTLS after the upgrade;
+- constrains `smtpd_tls_protocols` and `smtpd_tls_mandatory_protocols` to
+  `>=TLSv1.2` and asserts the effective values inside the container;
+- asserts opportunistic STARTTLS is advertised on port 25, that the negotiated
+  protocol is exactly TLS 1.2 or 1.3 (never TLS 1.0/1.1), that a legacy-only
+  client cannot downgrade the handshake, and that STARTTLS is not re-offered
+  after the upgrade;
 - starts a second `smtpd` on container port 2547 with
   `smtpd_tls_security_level=encrypt`, verifies plaintext `MAIL FROM` is
   refused with `530 5.7.0` and accepted after STARTTLS.
+
+### CLI limitation: stdout vs stderr
+
+`docker logs` merges a container's stdout and stderr, so it cannot by itself
+prove which stream a log line came from. The test therefore also runs Postfix
+once in the foreground with the attached streams redirected to separate files
+and asserts that a `postfix/master ... daemon started` line appears only in
+stdout. That is the closest separation the Docker CLI can demonstrate without
+reading the daemon's host-side JSON log file, which would require a host mount
+outside the harness's scope.
 
 `scripts/scan.sh`:
 
@@ -111,3 +134,12 @@ second argument nor `DEV_IMAGE` is supplied. When supplied, it checks
 `postconf mail_version` and that each tool in `DEV_IMAGE_TOOLS` resolves via
 `command -v` inside the image. The matrix work adds the dev image; this test
 does not depend on it being present.
+
+## Deferred follow-ups
+
+- Issue #13 covers pinning the `alpine:latest` / `python:3-alpine` helper
+  images by digest, adding a dedicated test interface for the SMTP sink, and
+  splitting the `EXIT` cleanup trap from the `INT`/`TERM` traps. These are
+  intentionally not implemented here.
+- Issue #14 covers making `scripts/scan.sh` fail closed on scanner errors;
+  that script is unchanged here.
