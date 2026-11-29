@@ -14,6 +14,9 @@ Safety rules enforced here (independently of the workflow's job dependencies):
   two matrix keys;
 * all artifacts must belong to the same run number/attempt (a partial re-run
   must not promote a mixture of attempts);
+* recovery requires FULL RERUNS: re-running only failed jobs reuses the earlier
+  prepare output while builds emit artifacts for the new attempt, so the
+  expected matrix for the current attempt is absent and promotion is refused;
 * alias names must follow scripts/tags.py and stay SemVer-compatible;
 * `latest` and single-number major aliases may only be promoted by the newest
   standard release, so a stale branch can never capture them;
@@ -221,7 +224,11 @@ def build_plan(
 
     missing = sorted(set(expected_by_key) - seen)
     if missing:
-        raise PromotionError("missing digest artifacts: " + ", ".join(missing))
+        raise PromotionError(
+            "missing digest artifacts: " + ", ".join(missing)
+            + "; full reruns are required, re-run all jobs (not just failures) "
+            + "so prepare and every build share the current attempt"
+        )
 
     # A partial re-run can leave successful artifacts from an earlier attempt
     # alongside fresh ones. Never promote such a mixture: the immutable tags
