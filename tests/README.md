@@ -27,6 +27,8 @@ Optional inputs:
 | `PERSIST_DEAD_SINK_PORT` / `PERSIST_SINK_PORT` / `PERSIST_SMTP_PORT` | `tests/e2e.sh` | host ports for the queued-mail persistence case (defaults 2545 / 2544 / 2543) |
 | `BAD_CONFIG_SMTP_PORT` | `tests/e2e.sh` | host port for the invalid-configuration case (default 2548) |
 | `BAD_CONFIG_TIMEOUT` | `tests/e2e.sh` | seconds allowed for the invalid-config container to exit (default 30) |
+| `STDOUT_PROOF_START_TIMEOUT` | `tests/e2e.sh` | seconds allowed for the daemon-start line to reach stdout (default 30) |
+| `STDOUT_PROOF_STOP_TIMEOUT` | `tests/e2e.sh` | seconds allowed for orderly termination of the stdout-proof container (default 15) |
 | `TLS_SMTP_PORT` / `TLS_ENCRYPT_PORT` | `tests/e2e-tls.sh` | host ports for TLS tests (defaults 2546 / 2547) |
 | `IMAGE` | `scripts/scan.sh` | default scan target when no argument is given |
 | `SCAN_OUTPUT_DIR` | `scripts/scan.sh` | where SBOM and scan JSON are written |
@@ -46,7 +48,13 @@ read-only into the container, and never committed to this repository.
   Python heredoc is forwarded with `docker run -i`, `MAIL FROM` must return
   250, and `RCPT TO` must return a permanent 5xx (a 554 is a tuple, not an
   exception), so the test fails if the relay is open;
-- stdout logging (`maillog_file = /dev/stdout`) with no syslog socket mounted;
+- stdout logging (`maillog_file = /dev/stdout`) with no syslog socket mounted.
+  The stream-proof container is named and tracked by the cleanup trap; startup
+  is proven by polling stdout for the daemon-start line until
+  `STDOUT_PROOF_START_TIMEOUT`, with no fixed delay, and termination is proven
+  by `docker stop` plus a foreground-client exit checked within
+  `STDOUT_PROOF_STOP_TIMEOUT`. Both waits are bounded and an early exit, OOM
+  kill, missing orderly-stop log or stderr leak fails the phase;
 - graceful SIGTERM shutdown via `docker stop --time 10`, asserting a handled
   exit state (not 137/SIGKILL, not OOM-killed) and the orderly-stop log line;
 - queued-mail persistence: with the sink unavailable a uniquely addressed
@@ -75,9 +83,13 @@ read-only into the container, and never committed to this repository.
   protocol is exactly TLS 1.2 or 1.3 (never TLS 1.0/1.1), that STARTTLS is not
   re-offered after the upgrade, and that a legacy-only client cannot downgrade
   the handshake. The downgrade probe lowers the client security level to
-  `SECLEVEL=0` so a genuine TLS 1.0/1.1 ClientHello is sent, and accepts the
-  result only with a protocol-version alert or a Postfix TLS rejection in the
-  server logs — a generic client-side `OSError`/`SSLError` is not sufficient;
+  `SECLEVEL=0` so a genuine TLS 1.0/1.1 ClientHello is sent. Success requires
+  only a received protocol-version alert reason (`TLSV1_ALERT_PROTOCOL_VERSION`)
+  or a server log line explicitly naming unsupported/protocol version (for
+  example `unsupported protocol` or `wrong version number`). A local
+  `NO_PROTOCOLS_AVAILABLE`, a generic `SSL_accept error ... -1`, a bare
+  `TLS library problem` line and other generic failures are rejected. Negative
+  probes for those cases run on every invocation before the handshake;
 - starts a second `smtpd` on container port 2547 with
   `smtpd_tls_security_level=encrypt`, verifies plaintext `MAIL FROM` is
   refused with `530 5.7.0` and accepted after STARTTLS.
@@ -90,7 +102,10 @@ once in the foreground with the attached streams redirected to separate files
 and asserts that a `postfix/master ... daemon started` line appears only in
 stdout. That is the closest separation the Docker CLI can demonstrate without
 reading the daemon's host-side JSON log file, which would require a host mount
-outside the harness's scope.
+outside the harness's scope. The foreground run is supervised by a Python
+parent: it polls the stdout file with a deadline (no fixed startup sleep) and
+uses a second deadline for `docker stop` plus the client's exit, so neither a
+slow start nor a failed stop can hang the harness.
 
 `scripts/scan.sh`:
 
