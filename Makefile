@@ -1,9 +1,22 @@
 BASE_IMAGE ?= debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
-VERSION := $(shell python3 scripts/manifest.py latest-version)
-SHA256 := $(shell python3 scripts/manifest.py latest-sha256)
+MANIFEST := python3 scripts/manifest.py
+TAGS := python3 scripts/tags.py
+FIRST_TAG := python3 -c 'import json,sys; print(json.load(sys.stdin)[0])'
+VERSION := $(shell $(MANIFEST) latest-version)
+SHA256 := $(shell $(MANIFEST) latest-sha256)
 IMAGE ?= jenserat/postfix:$(VERSION)-bootstrap
 
-.PHONY: all check build e2e test clean
+# Local matrix settings; CI can override these per run.
+IMAGE_PREFIX ?= jenserat/postfix
+RUN_NUMBER ?= 1
+RUN_ATTEMPT ?= 1
+
+# Emits one line per supported release: <version> <branch> <sha256>.
+# Keep this as a command, not a $(shell ...) result: make collapses newlines
+# in shell output, which would merge every release into a single line.
+MATRIX_CMD = $(MANIFEST) list-supported | python3 -c 'import json,sys; print("\n".join("{} {} {}".format(r["version"], r["branch"], r["sha256"]) for r in json.load(sys.stdin)))'
+
+.PHONY: all check build e2e test build-all e2e-all clean
 
 all: check build
 
@@ -11,13 +24,14 @@ check:
 	python3 -m py_compile scripts/manifest.py scripts/tags.py tests/smtp_sink.py
 	python3 scripts/manifest.py check
 	python3 scripts/tags.py --self-test
-	sh -n scripts/fetch-postfix.sh scripts/docker-entrypoint.sh tests/e2e.sh
+	sh -n scripts/fetch-postfix.sh scripts/docker-entrypoint.sh scripts/e2e-for-version.sh tests/e2e.sh
 
 build:
 	DOCKER_BUILDKIT=1 docker build \
 		--build-arg BASE_IMAGE="$(BASE_IMAGE)" \
 		--build-arg POSTFIX_VERSION="$(VERSION)" \
 		--build-arg POSTFIX_SHA256="$(SHA256)" \
+		--target runtime \
 		--tag "$(IMAGE)" \
 		.
 
@@ -25,6 +39,45 @@ e2e:
 	tests/e2e.sh "$(IMAGE)"
 
 test: check build e2e
+
+# Build every supported release in both flavors. Tags come from tags.py and
+# stay SemVer-compatible; no mutable or branch-level dev aliases are added.
+build-all:
+	@set -eu; \
+	$(MATRIX_CMD) | while read -r version branch sha256; do \
+		[ -n "$$version" ] || continue; \
+		standard_tag=$$($(TAGS) --version "$$version" --flavor standard --branch "$$branch" \
+			--run-number $(RUN_NUMBER) --run-attempt $(RUN_ATTEMPT) | $(FIRST_TAG)); \
+		dev_tag=$$($(TAGS) --version "$$version" --flavor dev --branch "$$branch" \
+			--run-number $(RUN_NUMBER) --run-attempt $(RUN_ATTEMPT) | $(FIRST_TAG)); \
+		echo "==> $(IMAGE_PREFIX):$$standard_tag (standard / runtime target)"; \
+		DOCKER_BUILDKIT=1 docker build \
+			--build-arg BASE_IMAGE="$(BASE_IMAGE)" \
+			--build-arg POSTFIX_VERSION="$$version" \
+			--build-arg POSTFIX_SHA256="$$sha256" \
+			--target runtime \
+			--tag "$(IMAGE_PREFIX):$$standard_tag" \
+			.; \
+		echo "==> $(IMAGE_PREFIX):$$dev_tag (dev target)"; \
+		DOCKER_BUILDKIT=1 docker build \
+			--build-arg BASE_IMAGE="$(BASE_IMAGE)" \
+			--build-arg POSTFIX_VERSION="$$version" \
+			--build-arg POSTFIX_SHA256="$$sha256" \
+			--target dev \
+			--tag "$(IMAGE_PREFIX):$$dev_tag" \
+			.; \
+	done
+
+# e2e.sh asserts against `manifest.py latest-version`, so run it through the
+# per-version helper to validate older releases against their own version.
+e2e-all: build-all
+	@set -eu; \
+	$(MATRIX_CMD) | while read -r version branch sha256; do \
+		[ -n "$$version" ] || continue; \
+		standard_tag=$$($(TAGS) --version "$$version" --flavor standard --branch "$$branch" \
+			--run-number $(RUN_NUMBER) --run-attempt $(RUN_ATTEMPT) | $(FIRST_TAG)); \
+		sh scripts/e2e-for-version.sh "$$version" "$(IMAGE_PREFIX):$$standard_tag"; \
+	done
 
 clean:
 	rm -rf scripts/__pycache__ tests/__pycache__
