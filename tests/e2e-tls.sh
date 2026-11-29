@@ -55,6 +55,8 @@ cat >> "$work/config/main.cf" <<EOF
 
 smtpd_tls_cert_file = /etc/postfix/tls/cert.pem
 smtpd_tls_key_file = /etc/postfix/tls/key.pem
+smtpd_tls_protocols = >=TLSv1.2
+smtpd_tls_mandatory_protocols = >=TLSv1.2
 EOF
 
 cp config/master.cf "$work/config/master.cf"
@@ -87,11 +89,20 @@ docker run --detach \
     "$image" >/dev/null
 wait_for_postfix "$container"
 docker exec "$container" postfix check
+for key in smtpd_tls_protocols smtpd_tls_mandatory_protocols; do
+    value=$(docker exec "$container" postconf "$key" | awk '{print $NF}')
+    [ "$value" = ">=TLSv1.2" ] || {
+        echo "$key is $value, expected >=TLSv1.2" >&2
+        exit 1
+    }
+done
+echo "TLS protocol floor >=TLSv1.2 confirmed"
 
 python3 - "$work/tls/cert.pem" "$tls_port" "$encrypt_port" <<'PY'
 import smtplib
 import ssl
 import sys
+import warnings
 
 cert, starttls_port, encrypt_port = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 
@@ -108,22 +119,42 @@ with smtplib.SMTP("127.0.0.1", starttls_port, timeout=10) as client:
     client.ehlo()
     assert "starttls" not in client.esmtp_features, "STARTTLS offered twice"
     version = client.sock.version()
-    assert version.startswith("TLSv1"), "unexpected TLS version: %s" % version
+    # TLSv1 and TLSv1.1 must never satisfy this test.
+    assert version in ("TLSv1.2", "TLSv1.3"), "unsupported TLS version: %s" % version
 print("STARTTLS handshake succeeded (%s)" % version)
 
+# 1b. A legacy-only client must not complete a handshake. Modern OpenSSL
+# clients may reject TLS 1.0/1.1 locally; either way the test must not accept
+# them. The configured protocol floor is asserted above.
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)
+    legacy = ssl.create_default_context(cafile=cert)
+    legacy.check_hostname = False
+    legacy.minimum_version = ssl.TLSVersion.TLSv1
+    legacy.maximum_version = ssl.TLSVersion.TLSv1_1
+try:
+    with smtplib.SMTP("127.0.0.1", starttls_port, timeout=10) as client:
+        client.ehlo()
+        client.starttls(context=legacy)
+except (ssl.SSLError, smtplib.SMTPException, OSError):
+    print("TLS 1.0/1.1 downgrade rejected")
+else:
+    raise SystemExit("TLS 1.0/1.1 handshake unexpectedly succeeded")
+
 # 2. Mandatory encrypt service: plaintext MAIL FROM must be refused before
-#    STARTTLS, then accepted afterwards.
+#    STARTTLS with the documented 5.7.0 status, then accepted afterwards.
 with smtplib.SMTP("127.0.0.1", encrypt_port, timeout=10) as client:
     client.ehlo()
     assert "starttls" in client.esmtp_features, "encrypt service missing STARTTLS"
     code, message = client.mail("sender@example.test")
     assert code == 530, "expected TLS-required refusal, got %s: %s" % (code, message)
+    assert b"5.7.0" in message, "expected 5.7.0 refusal, got %s: %s" % (code, message)
     client.starttls(context=context)
     client.ehlo()
     code, _ = client.mail("sender@example.test")
     assert code == 250, "MAIL FROM after STARTTLS returned %s" % code
     client.quit()
-print("encrypt-only STARTTLS handshake and plaintext rejection succeeded")
+print("encrypt-only STARTTLS handshake and 5.7.0 plaintext refusal succeeded")
 PY
 
 docker stop --time 10 "$container" >/dev/null
