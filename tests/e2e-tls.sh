@@ -1,0 +1,132 @@
+#!/bin/sh
+# End-to-end TLS validation: self-signed certificate, opportunistic STARTTLS
+# and mandatory "encrypt" smtpd in a separate service.
+#
+# Usage: tests/e2e-tls.sh <image-ref>
+set -eu
+
+image=${1:-jenserat/postfix:3.11.8-bootstrap}
+work=$(mktemp -d /tmp/postfix-e2e-tls.XXXXXX)
+container=postfix-e2e-tls-$(basename "$work")
+tls_port=${TLS_SMTP_PORT:-2546}
+encrypt_port=${TLS_ENCRYPT_PORT:-2547}
+container_encrypt_port=2547
+
+cleanup() {
+    docker rm -f "$container" >/dev/null 2>&1 || true
+    docker run --rm --user root --volume "$work:/work" alpine:latest \
+        sh -c 'rm -rf /work/* /work/.[!.]*' >/dev/null 2>&1 || true
+    rmdir "$work" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT INT TERM
+
+wait_for_postfix() {
+    python3 - "$1" <<'PY'
+import subprocess
+import sys
+import time
+
+container = sys.argv[1]
+for _ in range(100):
+    result = subprocess.run(
+        ["docker", "exec", container, "postfix", "status"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if result.returncode == 0:
+        sys.exit(0)
+    time.sleep(0.1)
+raise SystemExit("Postfix did not start (TLS run)")
+PY
+}
+
+echo "generating throwaway self-signed certificate"
+mkdir -p "$work/config" "$work/tls"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -subj "/CN=localhost" \
+    -keyout "$work/tls/key.pem" -out "$work/tls/cert.pem" >/dev/null 2>&1
+chmod 0644 "$work/tls/cert.pem"
+chmod 0640 "$work/tls/key.pem"
+
+cp config/main.cf "$work/config/main.cf"
+sed -i 's|^smtpd_tls_security_level = .*|smtpd_tls_security_level = may|' "$work/config/main.cf"
+cat >> "$work/config/main.cf" <<EOF
+
+smtpd_tls_cert_file = /etc/postfix/tls/cert.pem
+smtpd_tls_key_file = /etc/postfix/tls/key.pem
+EOF
+
+cp config/master.cf "$work/config/master.cf"
+cat >> "$work/config/master.cf" <<EOF
+
+# Mandatory-TLS service used by the E2E test.
+0.0.0.0:$container_encrypt_port inet n - n - - smtpd
+  -o smtpd_tls_security_level=encrypt
+EOF
+
+docker run --rm \
+    --volume "$work/config:/etc/postfix" \
+    "$image" chown root:root /etc/postfix/main.cf /etc/postfix/master.cf >/dev/null
+
+# Postfix reads the private key as the postfix user; grant group access to it.
+docker run --rm \
+    --volume "$work/tls:/etc/postfix/tls" \
+    "$image" sh -c \
+    'chown root:root /etc/postfix/tls /etc/postfix/tls/cert.pem && \
+     chown root:postfix /etc/postfix/tls/key.pem && \
+     chmod 0640 /etc/postfix/tls/key.pem' >/dev/null
+
+docker run --detach \
+    --name "$container" \
+    --publish "127.0.0.1:$tls_port:25" \
+    --publish "127.0.0.1:$encrypt_port:$container_encrypt_port" \
+    --volume "$work/config/main.cf:/etc/postfix/main.cf:ro" \
+    --volume "$work/config/master.cf:/etc/postfix/master.cf:ro" \
+    --volume "$work/tls:/etc/postfix/tls:ro" \
+    "$image" >/dev/null
+wait_for_postfix "$container"
+docker exec "$container" postfix check
+
+python3 - "$work/tls/cert.pem" "$tls_port" "$encrypt_port" <<'PY'
+import smtplib
+import ssl
+import sys
+
+cert, starttls_port, encrypt_port = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+
+# Trust only our generated self-signed certificate; hostname is intentionally
+# not checked because the client connects to 127.0.0.1 while CN=localhost.
+context = ssl.create_default_context(cafile=cert)
+context.check_hostname = False
+
+# 1. Opportunistic STARTTLS on the standard smtp service.
+with smtplib.SMTP("127.0.0.1", starttls_port, timeout=10) as client:
+    client.ehlo()
+    assert "starttls" in client.esmtp_features, "STARTTLS not advertised"
+    client.starttls(context=context)
+    client.ehlo()
+    assert "starttls" not in client.esmtp_features, "STARTTLS offered twice"
+    version = client.sock.version()
+    assert version.startswith("TLSv1"), "unexpected TLS version: %s" % version
+print("STARTTLS handshake succeeded (%s)" % version)
+
+# 2. Mandatory encrypt service: plaintext MAIL FROM must be refused before
+#    STARTTLS, then accepted afterwards.
+with smtplib.SMTP("127.0.0.1", encrypt_port, timeout=10) as client:
+    client.ehlo()
+    assert "starttls" in client.esmtp_features, "encrypt service missing STARTTLS"
+    code, message = client.mail("sender@example.test")
+    assert code == 530, "expected TLS-required refusal, got %s: %s" % (code, message)
+    client.starttls(context=context)
+    client.ehlo()
+    code, _ = client.mail("sender@example.test")
+    assert code == 250, "MAIL FROM after STARTTLS returned %s" % code
+    client.quit()
+print("encrypt-only STARTTLS handshake and plaintext rejection succeeded")
+PY
+
+docker stop --time 10 "$container" >/dev/null
+docker rm "$container" >/dev/null
+
+echo "TLS end-to-end tests passed for $image"
