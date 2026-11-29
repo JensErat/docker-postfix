@@ -7,6 +7,10 @@ The Postfix software included in the image is copyrighted by Wietse Venema,
 IBM Corporation, and other contributors. It is distributed under the Eclipse
 Public License 2.0 or the IBM Public License 1.0, at the recipient's choice.
 
+The combined upstream license text is included in this repository as LICENSE
+and copied into the image at /usr/share/doc/postfix/LICENSE. Image metadata
+declares org.opencontainers.image.licenses="EPL-2.0 OR IPL-1.0".
+
 Upstream source availability:
   https://postfix.mirrors.ovh.net/postfix-release/
   https://www.postfix.org/download.html
