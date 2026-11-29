@@ -6,17 +6,25 @@ name: Publish images
 # requests id-token/write and attestations/write.
 #
 # Safety contract:
-#   1. Build and test every supported release in both flavors.
-#   2. Push each tested image ONCE under an immutable, run-scoped tag and
-#      record its digest. Build jobs never move an alias.
-#   3. A separate promotion job runs only after EVERY matrix job (and the
-#      attestation job) succeeded, and moves aliases from digests only.
-#   One failed matrix entry therefore cannot move `latest`, a branch, a major
-#   alias, or a dev version tag.
+#   1. Build ONE candidate per matrix entry, resolve its digest, pull that exact
+#      digest, and run every test against `repository@digest`.
+#   2. Build jobs push immutable, run-scoped tags and emit one digest artifact
+#      each. The current run attempt is resolved at push/emit time and carried
+#      in artifact names, so a partial re-run cannot silently reuse a stale
+#      attempt's "immutable" tag.
+#   3. A separate promoter runs only after EVERY matrix entry (and the
+#      attestation job) succeeded, and moves aliases from digests only. Live
+#      promotion additionally requires an attestation success, not a skip or a
+#      cancellation.
+#   4. Live work (push/attest/promote) is gated on refs/heads/main. Anywhere
+#      else - including a manual dispatch - resolves to dry_run=true.
 #
-# workflow_dispatch dry_run=true builds and tests the full matrix, skips the
-# registry push, and exercises the promotion plan with deterministic fake
-# digests. It never needs GHCR credentials and never changes a mutable tag.
+# workflow_dispatch with dry_run=true (or any run outside refs/heads/main)
+# builds and tests the candidate locally, skips registry writes, and exercises
+# the promotion plan with deterministic fake digests. No mutable tag is moved.
+#
+# The vulnerability scan step below is advisory only; strict, closed
+# vulnerability gating is tracked in issue #14.
 
 on:
   push:
@@ -65,9 +73,15 @@ jobs:
         env:
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
         run: |
-          if [ "$INPUT_DRY_RUN" = "true" ] || [ "$EVENT_NAME" = "pull_request" ]; then
+          set -eu
+          # Live publishing is only reachable from the main branch. A scheduled
+          # run uses the default branch and a dispatch can pick any ref, so both
+          # are forced into dry-run mode off main.
+          if [ "$INPUT_DRY_RUN" = "true" ] || [ "$EVENT_NAME" = "pull_request" ] || [ "$REF" != "refs/heads/main" ]; then
             echo "dry_run=true" >> "$GITHUB_OUTPUT"
+            echo "forcing dry-run: ref=$REF event=$EVENT_NAME input=$INPUT_DRY_RUN" >&2
           else
             echo "dry_run=false" >> "$GITHUB_OUTPUT"
           fi
@@ -92,7 +106,7 @@ jobs:
       - name: Publish expected matrix artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: publish-matrix
+          name: publish-matrix-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/matrix.json
           if-no-files-found: error
 
@@ -117,8 +131,11 @@ jobs:
           python-version: '3.12'
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Refuse live build outside main
+        if: ${{ needs.prepare.outputs.dry_run != 'true' && github.ref != 'refs/heads/main' }}
+        run: echo 'live publishing requires refs/heads/main' >&2; exit 1
       - name: Log in to GHCR
-        if: ${{ needs.prepare.outputs.dry_run != 'true' }}
+        if: ${{ needs.prepare.outputs.dry_run != 'true' && github.ref == 'refs/heads/main' }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
@@ -135,8 +152,10 @@ jobs:
           VERSION: ${{ matrix.version }}
           FLAVOR: ${{ matrix.flavor }}
           BRANCH: ${{ matrix.branch }}
+          # The attempt is resolved here, not read from the prepare output: a
+          # partial re-run reuses that output but still gets a fresh attempt.
           RUN_NUMBER: ${{ matrix.run_number }}
-          RUN_ATTEMPT: ${{ matrix.run_attempt }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
           LATEST: ${{ matrix.latest }}
         run: |
           set -- \
@@ -152,38 +171,13 @@ jobs:
           jq -e 'length > 0' "$RUNNER_TEMP/tags.json" > /dev/null
           echo "unique=$(jq -r '.[0]' "$RUNNER_TEMP/tags.json")" >> "$GITHUB_OUTPUT"
           echo "all=$(jq -c '.' "$RUNNER_TEMP/tags.json")" >> "$GITHUB_OUTPUT"
-      - name: Build image for testing (GHA cache)
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: .
-          target: ${{ matrix.target }}
-          build-args: |
-            BASE_IMAGE=${{ env.BASE_IMAGE }}
-            POSTFIX_VERSION=${{ matrix.version }}
-            POSTFIX_SHA256=${{ matrix.sha256 }}
-          load: true
-          tags: postfix-publish:${{ matrix.key }}
-          cache-from: type=gha,scope=${{ matrix.key }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.key }}
-      - name: Verify exact Postfix version
-        env:
-          VERSION: ${{ matrix.version }}
-        run: |
-          reported=$(docker run --rm "postfix-publish:${{ matrix.key }}" \
-            postconf mail_version | awk '{print $NF}')
-          echo "reported postfix version: $reported (expected $VERSION)"
-          [ "$reported" = "$VERSION" ]
-      - name: End-to-end test
-        run: sh scripts/e2e-for-version.sh '${{ matrix.version }}' "postfix-publish:${{ matrix.key }}"
-      - name: TLS end-to-end test
-        run: tests/e2e-tls.sh "postfix-publish:${{ matrix.key }}"
-      - name: SBOM and vulnerability scan
-        env:
-          SCAN_OUTPUT_DIR: ${{ runner.temp }}/scan
-        run: scripts/scan.sh "postfix-publish:${{ matrix.key }}"
-      - name: Push immutable image by digest (OCI, provenance and SBOM)
-        id: push
-        if: ${{ needs.prepare.outputs.dry_run != 'true' }}
+      # Exactly one of the next two steps runs. The live step pushes a single
+      # candidate with provenance/SBOM; the dry-run step loads the same source
+      # into the local daemon without touching the registry. Tests below always
+      # target the candidate resolved from that one build.
+      - name: Build candidate image (live push)
+        id: build_push
+        if: ${{ needs.prepare.outputs.dry_run != 'true' && github.ref == 'refs/heads/main' }}
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
@@ -195,28 +189,94 @@ jobs:
           provenance: mode=max
           sbom: true
           cache-from: type=gha,scope=${{ matrix.key }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.key }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.tags.outputs.unique }},push=true,oci-mediatypes=true
-      - name: Resolve pushed digest
+      - name: Build candidate image (offline dry run)
+        id: build_local
+        if: ${{ needs.prepare.outputs.dry_run == 'true' }}
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          build-args: |
+            BASE_IMAGE=${{ env.BASE_IMAGE }}
+            POSTFIX_VERSION=${{ matrix.version }}
+            POSTFIX_SHA256=${{ matrix.sha256 }}
+          load: true
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.tags.outputs.unique }}
+          cache-from: type=gha,scope=${{ matrix.key }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.key }}
+      - name: Resolve candidate digest
         id: digest
         env:
           DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
-          ACTION_DIGEST: ${{ steps.push.outputs.digest }}
-          ACTION_METADATA: ${{ steps.push.outputs.metadata }}
+          PUSH_DIGEST: ${{ steps.build_push.outputs.digest }}
+          PUSH_METADATA: ${{ steps.build_push.outputs.metadata }}
         run: |
           set -eu
           if [ "$DRY_RUN" = "true" ]; then
+            # The promotion plan fills this with a deterministic fake digest;
+            # no registry object exists in a dry run.
             echo 'digest=' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          digest=$ACTION_DIGEST
-          if [ -z "$digest" ] && [ -n "$ACTION_METADATA" ]; then
-            digest=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("containerimage.digest") or "")' "$ACTION_METADATA")
+          digest=$PUSH_DIGEST
+          if [ -z "$digest" ] && [ -n "$PUSH_METADATA" ]; then
+            digest=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("containerimage.digest") or "")' "$PUSH_METADATA")
           fi
           case "$digest" in
             sha256:*) ;;
             *) echo "no valid pushed digest for ${{ matrix.key }}: '$digest'" >&2; exit 1 ;;
           esac
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Pull exact candidate digest
+        if: ${{ needs.prepare.outputs.dry_run != 'true' }}
+        env:
+          REF: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.digest.outputs.digest }}
+        run: docker pull "$REF"
+      - name: Resolve exact image reference for tests
+        id: candidate
+        env:
+          DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+          REPOSITORY: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          UNIQUE_TAG: ${{ steps.tags.outputs.unique }}
+        run: |
+          set -eu
+          if [ "$DRY_RUN" = "true" ]; then
+            ref="$REPOSITORY:$UNIQUE_TAG"
+          else
+            case "$DIGEST" in
+              sha256:*) ;;
+              *) echo "refusing to test without an exact digest for ${{ matrix.key }}" >&2; exit 1 ;;
+            esac
+            ref="$REPOSITORY@$DIGEST"
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - name: Verify exact Postfix version
+        env:
+          VERSION: ${{ matrix.version }}
+          IMAGE_REF: ${{ steps.candidate.outputs.ref }}
+        run: |
+          set -eu
+          reported=$(docker run --rm "$IMAGE_REF" postconf mail_version | awk '{print $NF}')
+          echo "reported postfix version: $reported (expected $VERSION)"
+          [ "$reported" = "$VERSION" ]
+      - name: End-to-end test
+        env:
+          IMAGE_REF: ${{ steps.candidate.outputs.ref }}
+        run: sh scripts/e2e-for-version.sh '${{ matrix.version }}' "$IMAGE_REF"
+      - name: TLS end-to-end test
+        env:
+          IMAGE_REF: ${{ steps.candidate.outputs.ref }}
+        run: tests/e2e-tls.sh "$IMAGE_REF"
+      # Advisory only: scan.sh does not yet install or fail closed on a pinned
+      # scanner. Strict/closed vulnerability gating is tracked in issue #14.
+      - name: SBOM and vulnerability scan (advisory, see #14)
+        env:
+          IMAGE_REF: ${{ steps.candidate.outputs.ref }}
+          SCAN_OUTPUT_DIR: ${{ runner.temp }}/scan
+        run: scripts/scan.sh "$IMAGE_REF"
       - name: Write digest artifact
         env:
           VERSION: ${{ matrix.version }}
@@ -224,7 +284,7 @@ jobs:
           FLAVOR: ${{ matrix.flavor }}
           KEY: ${{ matrix.key }}
           RUN_NUMBER: ${{ matrix.run_number }}
-          RUN_ATTEMPT: ${{ matrix.run_attempt }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
           LATEST: ${{ matrix.latest }}
           DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
           DIGEST: ${{ steps.digest.outputs.digest }}
@@ -244,14 +304,14 @@ jobs:
       - name: Upload digest artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: digest-${{ matrix.key }}
+          name: digest-${{ matrix.key }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/digest.json
           if-no-files-found: error
 
   attest:
     name: Attest ${{ matrix.key }}
     needs: [prepare, build]
-    if: ${{ needs.prepare.outputs.dry_run != 'true' }}
+    if: ${{ needs.prepare.outputs.dry_run != 'true' && github.ref == 'refs/heads/main' }}
     permissions:
       contents: read
       id-token: write
@@ -265,7 +325,7 @@ jobs:
       - name: Download digest artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: digest-${{ matrix.key }}
+          name: digest-${{ matrix.key }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/digest
       - name: Read pushed digest
         id: subject
@@ -293,7 +353,11 @@ jobs:
         always() &&
         needs.prepare.result == 'success' &&
         needs.build.result == 'success' &&
-        (needs.attest.result == 'success' || needs.attest.result == 'skipped')
+        (
+          needs.attest.result == 'success' ||
+          (needs.prepare.outputs.dry_run == 'true' && needs.attest.result == 'skipped')
+        ) &&
+        (needs.prepare.outputs.dry_run == 'true' || github.ref == 'refs/heads/main')
       }}
     permissions:
       contents: read
@@ -311,7 +375,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Log in to GHCR
-        if: ${{ needs.prepare.outputs.dry_run != 'true' }}
+        if: ${{ needs.prepare.outputs.dry_run != 'true' && github.ref == 'refs/heads/main' }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
@@ -320,18 +384,23 @@ jobs:
       - name: Download expected matrix
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: publish-matrix
+          name: publish-matrix-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/expected
       - name: Download digest artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: digest-*
+          pattern: digest-*-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/digests
       - name: Promote aliases from tested digests
         env:
           DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
+          REF: ${{ github.ref }}
         run: |
           set -eu
+          if [ "$DRY_RUN" != "true" ] && [ "$REF" != "refs/heads/main" ]; then
+            echo 'live alias promotion requires refs/heads/main' >&2
+            exit 1
+          fi
           set -- \
             --digests-dir "$RUNNER_TEMP/digests" \
             --expected-matrix "$RUNNER_TEMP/expected/matrix.json" \

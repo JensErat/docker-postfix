@@ -67,8 +67,15 @@ def self_test() -> None:
     keys = [entry["key"] for entry in matrix["include"]]
     assert len(keys) == len(set(keys))
     assert len(keys) == 2 * len(manifest_module.supported(manifest_module.load()))
+    # Derive the expected latest owner from the manifest: a new patch release
+    # must not break the publishing self-test (or the workflow that runs it).
+    newest = manifest_module.latest(manifest_module.load())["version"]
     owners = [entry["key"] for entry in matrix["include"] if entry["latest"]]
-    assert owners == ["standard-3.11.8"], owners
+    assert owners == [f"standard-{newest}"], owners
+    assert all(
+        entry["flavor"] == "standard" and entry["version"] == newest
+        for entry in matrix["include"] if entry["latest"]
+    )
     for entry in matrix["include"]:
         assert entry["target"] == TARGETS[entry["flavor"]]
         assert entry["run_number"] == 42 and entry["run_attempt"] == 1

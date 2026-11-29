@@ -10,7 +10,10 @@ and tested by a build job.
 Safety rules enforced here (independently of the workflow's job dependencies):
 
 * every matrix entry must have exactly one well-formed sha256 digest;
-* no unexpected or duplicate digest artifacts;
+* no unexpected or duplicate digest artifacts, and no digest may be shared by
+  two matrix keys;
+* all artifacts must belong to the same run number/attempt (a partial re-run
+  must not promote a mixture of attempts);
 * alias names must follow scripts/tags.py and stay SemVer-compatible;
 * `latest` and single-number major aliases may only be promoted by the newest
   standard release, so a stale branch can never capture them;
@@ -220,6 +223,25 @@ def build_plan(
     if missing:
         raise PromotionError("missing digest artifacts: " + ", ".join(missing))
 
+    # A partial re-run can leave successful artifacts from an earlier attempt
+    # alongside fresh ones. Never promote such a mixture: the immutable tags
+    # would describe more than one attempt of the same workflow run.
+    attempts = {(int(entry["run_number"]), int(entry["run_attempt"])) for entry in normalized}
+    if len(attempts) != 1:
+        raise PromotionError(f"mixed run attempts across digest artifacts: {sorted(attempts)}")
+
+    # One digest must not be claimed by two matrix keys. Otherwise the same
+    # tested image could be promoted under two unrelated aliases, hiding a
+    # build that never produced the bytes it claims.
+    digest_owners: dict[str, str] = {}
+    for entry in normalized:
+        digest = entry["digest"]
+        previous = digest_owners.setdefault(digest, entry["key"])
+        if previous != entry["key"]:
+            raise PromotionError(
+                f"digest {digest} claimed by both {previous} and {entry['key']}"
+            )
+
     standard = [entry for entry in normalized if entry["flavor"] == "standard"]
     dev = [entry for entry in normalized if entry["flavor"] == "dev"]
     if not standard or not dev:
@@ -400,6 +422,28 @@ def self_test() -> None:
     expect_error(
         "duplicate artifact",
         lambda: build_plan(extra, matrix, repository=REPOSITORY),
+    )
+
+    # The same digest may not back two different matrix keys.
+    shared = sample_entries(matrix)
+    shared[1]["digest"] = shared[0]["digest"]
+    expect_error(
+        "digest shared by two keys",
+        lambda: build_plan(shared, matrix, repository=REPOSITORY),
+    )
+
+    # A partial re-run can mix artifacts from two attempts. Even when each
+    # artifact matches its (stale) expected entry, promotion must refuse.
+    mixed_matrix = sample_matrix()
+    next(
+        item for item in mixed_matrix["include"]
+        if item["key"] == "standard-3.11.8"
+    )["run_attempt"] = 2
+    expect_error(
+        "mixed run attempts",
+        lambda: build_plan(
+            sample_entries(mixed_matrix), mixed_matrix, repository=REPOSITORY
+        ),
     )
 
     unexpected = sample_entries(matrix)
