@@ -21,8 +21,9 @@ MATRIX_CMD = $(MANIFEST) list-supported | python3 -c 'import json,sys; print("\n
 all: check build
 
 check:
-	python3 -m py_compile scripts/manifest.py scripts/tags.py scripts/check-upstream.py tests/smtp_sink.py .github/scripts/matrix.py .github/scripts/check-pr-title.py
+	python3 -m py_compile scripts/manifest.py scripts/tags.py scripts/check-upstream.py scripts/check-license.py tests/smtp_sink.py .github/scripts/matrix.py .github/scripts/check-pr-title.py
 	python3 scripts/manifest.py check
+	python3 scripts/check-license.py
 	python3 scripts/tags.py --self-test
 	python3 scripts/check-upstream.py --self-test
 	sh -n scripts/fetch-postfix.sh scripts/docker-entrypoint.sh scripts/e2e-for-version.sh scripts/scan.sh tests/e2e.sh tests/e2e-tls.sh .github/scripts/verify-postfix-upgrade.sh

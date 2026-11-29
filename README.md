@@ -12,9 +12,11 @@ the mail queue and Postfix-owned data on volumes.
   build matrix are active.
 - Renovate is configured but runs **dry-run only**. It validates the config and
   reports what it would change; it never opens, updates, labels, or merges PRs.
-- GHCR publishing is **planned** in a separate change. Build jobs neither push
-  images nor promote mutable tags. Until publishing is merged, build images
-  locally and verify and pin any registry reference you deploy yourself.
+- GHCR publishing is **implemented but not active for this branch**. The
+  `publish` workflow triggers only on `main`, a daily schedule, or manual
+  dispatch. Build jobs push immutable run-scoped tags; a separate job promotes
+  aliases only after the whole matrix passes. Until the branch is merged to
+  `main`, build images locally and pin any registry reference yourself.
 
 ## Supported releases
 
@@ -63,8 +65,9 @@ python3 scripts/tags.py --version 3.11.8 --flavor dev --branch 3.11 --run-number
 build tags. The standard flavor also yields the mutable aliases `<version>`,
 `<branch>`, and `<major>`, plus `latest` when `--latest` is passed. Local
 `make build` does not create those aliases: it uses `IMAGE`, which defaults to
-`jenserat/postfix:<version>-bootstrap`. Publishing owns alias promotion and is
-planned, not active. There is no generic `dev` or branch-level `3.11-dev` tag.
+`jenserat/postfix:<version>-bootstrap`. The `publish` workflow owns alias
+promotion and is not active on feature branches. There is no generic `dev` or
+branch-level `3.11-dev` tag.
 
 ## Quickstart
 
@@ -229,9 +232,12 @@ source is unchanged and no shim ships in either runtime image.
   `--dry-run=full`: no PRs are created or automerged today. Enabling live
   Renovate and its dormant automerge rules is a separate decision requiring
   branch protection with `ci-success` required.
-- **Publishing to GHCR** is planned in a parallel change. Build jobs do not push
-  or promote tags; publishing will own alias promotion. Do not assume a registry
-  alias exists or is current until that change lands.
+- **Publishing to GHCR** is implemented in `.github/workflows/publish.yml` but
+  triggers only on `main`, a daily schedule, or manual dispatch. Each build job
+  pushes one immutable run-scoped tag; `promote-tags.py` moves aliases only after
+  every matrix job and the attestation job succeed. A dry-run dispatch builds and
+  validates everything without registry writes. Do not assume a registry alias
+  exists until the workflow has run successfully on `main`.
 
 ## Digest pinning and rollback
 

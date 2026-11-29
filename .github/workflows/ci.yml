@@ -64,6 +64,8 @@ jobs:
           /bin/hadolint --failure-threshold error Dockerfile
       - name: Upstream audit parser fixtures
         run: python3 scripts/check-upstream.py --self-test
+      - name: License and notice verification
+        run: python3 scripts/check-license.py
 
   golden-path:
     name: make check / build / e2e
