@@ -1,0 +1,32 @@
+name: Upstream support audit
+
+# Daily read-only check of the upstream source index. It alerts when a locally
+# supported branch disappears from upstream's stable / still-supported
+# sections, but it never edits versions/postfix.json or removes a branch.
+# Parser drift (renamed anchors or empty sections) fails the job.
+
+on:
+  schedule:
+    - cron: '43 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Audit stable/supported sections
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+      - name: Parser fixture self-test
+        run: python3 scripts/check-upstream.py --self-test
+      - name: Fetch and audit upstream index
+        run: python3 scripts/check-upstream.py --fetch --manifest versions/postfix.json

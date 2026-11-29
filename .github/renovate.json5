@@ -1,0 +1,144 @@
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+
+  // Renovate is configured, not enabled for live writes: the scheduled
+  // workflow in .github/workflows/renovate.yml always passes --dry-run=full.
+  // Flipping that to live is a separate decision that requires branch
+  // protection with the `ci-success` check on the target branch.
+  extends: [
+    'config:recommended',
+    ':semanticCommits',
+    ':semanticCommitScope(deps)',
+  ],
+  enabledManagers: ['custom.regex', 'dockerfile', 'github-actions'],
+  timezone: 'Etc/UTC',
+  schedule: ['after 10pm every weekday', 'before 5am every weekday', 'every weekend'],
+  semanticCommits: 'enabled',
+  semanticCommitType: 'chore',
+  semanticCommitScope: 'deps',
+  separateMinorPatch: true,
+  prConcurrentLimit: 5,
+  labels: ['dependencies'],
+
+  // Automerge relies on branch protection requiring the stable `ci-success`
+  // check. Renovate never automerges while checks are pending or failing
+  // (ignoreTests stays false).
+  automergeType: 'pr',
+  automergeStrategy: 'squash',
+  platformAutomerge: true,
+  ignoreTests: false,
+
+  dockerfile: { enabled: true },
+  'github-actions': { enabled: true },
+
+  // HTML datasource over the same upstream source index used by
+  // scripts/fetch-postfix.sh and scripts/check-upstream.py. Tarball links
+  // like official/postfix-3.11.8.tar.gz are turned into plain versions by
+  // the extractVersion rule below.
+  customDatasources: {
+    'postfix-releases': {
+      defaultRegistryUrlTemplate: 'https://postfix.mirrors.ovh.net/postfix-release/',
+      format: 'html',
+    },
+  },
+
+  // Only the "version" field is rewritten. This manager cannot add or remove
+  // a release entry, change "supported", or otherwise alter support policy.
+  customManagers: [
+    {
+      customType: 'regex',
+      description: 'Postfix source release in versions/postfix.json',
+      managerFilePatterns: ['/^versions/postfix\\.json$/'],
+      matchStrings: [
+        '"branch":\\s*"(?<branch>\\d+\\.\\d+)",[\\s\\S]*?"version":\\s*"(?<currentValue>\\d+\\.\\d+\\.\\d+)"',
+      ],
+      depNameTemplate: 'postfix-{{{branch}}}',
+      datasourceTemplate: 'custom.postfix-releases',
+      registryUrlTemplate: 'https://postfix.mirrors.ovh.net/postfix-release/',
+      versioningTemplate: 'semver',
+    },
+  ],
+
+  packageRules: [
+    {
+      description: 'Strip the tarball filename so the datasource yields plain versions',
+      matchManagers: ['custom.regex'],
+      matchDatasources: ['custom.postfix-releases'],
+      extractVersion: '.*postfix-(?<version>\\d+\\.\\d+\\.\\d+)\\.tar\\.gz$',
+      versioning: 'semver',
+    },
+
+    {
+      // Fail closed for any branch without an explicit rule below. Adding a
+      // Postfix branch is a support-policy change and needs a human edit here.
+      description: 'Unlisted Postfix branches are not proposed automatically',
+      matchManagers: ['custom.regex'],
+      allowedVersions: '/^$/',
+      automerge: false,
+      labels: ['manual-review', 'support-policy'],
+    },
+    {
+      description: 'Postfix 3.11 stays on 3.11.x',
+      matchManagers: ['custom.regex'],
+      matchDepNames: ['postfix-3.11'],
+      matchCurrentVersion: '3.11.x',
+      allowedVersions: '3.11.x',
+    },
+    {
+      description: 'Postfix 3.10 stays on 3.10.x',
+      matchManagers: ['custom.regex'],
+      matchDepNames: ['postfix-3.10'],
+      matchCurrentVersion: '3.10.x',
+      allowedVersions: '3.10.x',
+    },
+    {
+      description: 'Postfix 3.9 stays on 3.9.x',
+      matchManagers: ['custom.regex'],
+      matchDepNames: ['postfix-3.9'],
+      matchCurrentVersion: '3.9.x',
+      allowedVersions: '3.9.x',
+    },
+    {
+      description: 'Postfix 3.8 stays on 3.8.x',
+      matchManagers: ['custom.regex'],
+      matchDepNames: ['postfix-3.8'],
+      matchCurrentVersion: '3.8.x',
+      allowedVersions: '3.8.x',
+    },
+
+    {
+      // The bot operator must allow this command globally via `allowedCommands`
+      // (global-only option) and provide curl, gnupg and sha256sum in the
+      // Renovate image. The script verifies the pinned upstream signature and
+      // writes the checksum only after verification succeeds.
+      description: 'Verify upstream signature and checksum before a Postfix bump',
+      matchManagers: ['custom.regex'],
+      postUpgradeTasks: {
+        commands: [
+          'sh .github/scripts/verify-postfix-upgrade.sh {{{newVersion}}} versions/postfix.json',
+        ],
+        fileFilters: ['versions/postfix.json'],
+        executionMode: 'update',
+      },
+    },
+
+    {
+      description: 'Low-risk updates may automerge only after ci-success',
+      matchUpdateTypes: ['patch', 'pin', 'pinDigest', 'digest'],
+      automerge: true,
+      labels: ['automerge'],
+    },
+    {
+      description: 'Major/minor updates always need manual review',
+      matchUpdateTypes: ['major', 'minor'],
+      automerge: false,
+      labels: ['manual-review'],
+    },
+    {
+      description: 'CI and Renovate configuration changes always need manual review',
+      matchFileNames: ['.github/workflows/**', '.github/renovate.json5'],
+      automerge: false,
+      labels: ['manual-review', 'ci-config'],
+    },
+  ],
+}

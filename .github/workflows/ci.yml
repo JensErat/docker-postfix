@@ -1,0 +1,112 @@
+name: CI
+
+# Pull-request CI. No secrets are referenced here: fork PRs must be able to run
+# the whole suite. Publishing and Renovate credentials live in separate
+# workflows that never trigger on pull_request.
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-title:
+    name: Conventional Commit PR title
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: python3 .github/scripts/check-pr-title.py
+
+  static-checks:
+    name: Static checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+      - name: make check
+        run: make check
+      - name: actionlint (pinned container)
+        run: >-
+          docker run --rm --volume "$PWD:/work:ro" --workdir /work
+          rhysd/actionlint@sha256:1d74bfc9fd1963af8f89a7c22afaaafd42f49aad711a09951d02cb996398f61d
+          -color
+      - name: shellcheck (pinned container)
+        run: >-
+          docker run --rm --volume "$PWD:/work:ro" --workdir /work
+          koalaman/shellcheck-alpine@sha256:7c6a5115899d99323b22fc84b29e924aef5b6fa985612e450a8c356969ebb577
+          shellcheck scripts/fetch-postfix.sh scripts/docker-entrypoint.sh tests/e2e.sh
+          .github/scripts/verify-postfix-upgrade.sh
+      # Best-practice warnings (unpinned apt packages, variable FROM) are
+      # advisory for the bootstrap image; only hadolint errors fail the job.
+      - name: hadolint (pinned container)
+        run: >-
+          docker run --rm --volume "$PWD:/work:ro" --workdir /work
+          hadolint/hadolint@sha256:9259e253a4e299b50c92006149dd3a171c7ea3c5bd36f060022b5d2c1ff0fbbe
+          /bin/hadolint --failure-threshold error Dockerfile
+      - name: Upstream audit parser fixtures
+        run: python3 scripts/check-upstream.py --self-test
+
+  golden-path:
+    name: make check / build / e2e
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+      - name: make check
+        run: make check
+      - name: make build
+        run: make build
+      - name: make e2e
+        run: make e2e
+
+  matrix:
+    name: Supported-version matrix
+    uses: ./.github/workflows/build-test.yml
+
+  # Stable, single job name used by branch protection and by Renovate automerge.
+  ci-success:
+    name: ci-success
+    if: always()
+    needs: [pr-title, static-checks, golden-path, matrix]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Aggregate required job results
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          failed=0
+          for result in $RESULTS; do
+            case "$result" in
+              success|skipped) ;;
+              *) echo "required job did not pass: $result"; failed=1 ;;
+            esac
+          done
+          [ "$failed" -eq 0 ] || {
+            echo 'ci-success: one or more required jobs did not pass' >&2
+            exit 1
+          }
+          echo 'ci-success: all required jobs passed'
