@@ -124,6 +124,59 @@ def docker_logs():
 context = ssl.create_default_context(cafile=cert)
 context.check_hostname = False
 
+
+# Acceptance evidence for the downgrade probe. A legacy ClientHello can fail
+# locally (for example OpenSSL's NO_PROTOCOLS_AVAILABLE) and Postfix logs a
+# bare "SSL_accept error ... -1" for many unrelated causes; neither proves a
+# protocol-version rejection. Accept only a received protocol-version alert or
+# a server log line that explicitly names an unsupported/protocol version.
+def client_version_alert(exc):
+    if not isinstance(exc, ssl.SSLError):
+        return False
+    lowered = str(exc).lower()
+    if "no_protocols_available" in lowered or "no protocols available" in lowered:
+        return False
+    reason = str(getattr(exc, "reason", "") or "").upper()
+    return (
+        "ALERT_PROTOCOL_VERSION" in reason
+        or "alert protocol version" in lowered
+        or "alert_protocol_version" in lowered
+    )
+
+
+def server_version_rejection(lines):
+    for line in lines:
+        lowered = line.lower()
+        if "no_protocols_available" in lowered or "no protocols available" in lowered:
+            continue
+        if any(token in lowered for token in (
+            "unsupported protocol",
+            "protocol version",
+            "wrong version number",
+            "version not supported",
+        )):
+            return line
+    return None
+
+
+# Negative probes run on every invocation: generic client failures and generic
+# server TLS errors must never satisfy the downgrade assertion.
+for _name, _error, _lines, _expected in (
+    ("local NO_PROTOCOLS_AVAILABLE", RuntimeError("NO_PROTOCOLS_AVAILABLE"), [], False),
+    ("client policy SSLError", ssl.SSLError("[SSL: NO_PROTOCOLS_AVAILABLE] no protocols available"), [], False),
+    ("generic handshake alert", ssl.SSLError("[SSL: SSLV3_ALERT_HANDSHAKE_FAILURE] sslv3 alert handshake failure"), [], False),
+    ("connection timeout", TimeoutError("timed out"), [], False),
+    ("bare SSL_accept error", None, ["postfix/smtpd[1]: SSL_accept error from unknown[172.17.0.1]: -1"], False),
+    ("bare TLS library problem", None, ["postfix/smtpd[1]: warning: TLS library problem: error:00000000:lib(0)::reason(0):"], False),
+    ("received protocol-version alert", ssl.SSLError("[SSL: TLSV1_ALERT_PROTOCOL_VERSION] tlsv1 alert protocol version"), [], True),
+    ("server names unsupported protocol", None, ["postfix/smtpd[1]: warning: TLS library problem: error:0A000102:SSL routines::unsupported protocol:..."], True),
+    ("server names wrong version", None, ["postfix/smtpd[1]: warning: wrong version number"], True),
+):
+    _accepted = bool(client_version_alert(_error) or server_version_rejection(_lines))
+    if _accepted != _expected:
+        raise SystemExit("downgrade evidence self-test failed (%s)" % _name)
+print("downgrade evidence self-test passed (generic failures rejected)")
+
 # 1. Opportunistic STARTTLS on the standard smtp service.
 with smtplib.SMTP("127.0.0.1", starttls_port, timeout=10) as client:
     client.ehlo()
@@ -167,31 +220,16 @@ if legacy_error is None:
     raise SystemExit("TLS 1.0/1.1 handshake unexpectedly succeeded")
 
 detail = "%s: %s" % (type(legacy_error).__name__, legacy_error)
-alert_tokens = (
-    "protocol version",
-    "unsupported protocol",
-    "version not supported",
-    "no protocols available",
-)
-client_alert = any(token in detail.lower() for token in alert_tokens)
 logs_after = docker_logs()
 new_logs = logs_after[len(logs_before):] if logs_after.startswith(logs_before) else logs_after
-server_lines = [
-    line for line in new_logs.splitlines()
-    if any(token in line.lower() for token in (
-        "ssl_accept error",
-        "unsupported protocol",
-        "protocol version",
-        "tlsv1 alert",
-        "tls library problem",
-    ))
-]
-if not client_alert and not server_lines:
+client_evidence = client_version_alert(legacy_error)
+server_evidence = server_version_rejection(new_logs.splitlines())
+if not client_evidence and not server_evidence:
     raise SystemExit(
-        "TLS 1.0/1.1 probe failed without server rejection evidence "
-        "(client error: %s; new server log lines: %r)" % (detail, server_lines)
+        "TLS 1.0/1.1 probe failed without protocol-version rejection evidence "
+        "(client error: %s; new server log lines: %r)" % (detail, new_logs)
     )
-evidence = server_lines[0] if server_lines else detail
+evidence = server_evidence or detail
 print("TLS 1.0/1.1 downgrade rejected by server (%s)" % evidence)
 
 # 2. Mandatory encrypt service: plaintext MAIL FROM must be refused before

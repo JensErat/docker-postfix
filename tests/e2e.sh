@@ -35,6 +35,11 @@ hardened_caps="--cap-drop ALL \
 
 cleanup() {
     docker rm -f "$container" >/dev/null 2>&1 || true
+    # The stdout stream-proof runs its own named container; a failure or
+    # interrupt must not leave it running over a deleted work directory.
+    if [ -n "${stdout_proof_container:-}" ]; then
+        docker rm -f "$stdout_proof_container" >/dev/null 2>&1 || true
+    fi
     # The invalid-config case runs a separate container/client. Track both so
     # a failure or interruption cannot leave it running over a deleted workdir.
     if [ -n "${bad_run_pid:-}" ]; then
@@ -179,21 +184,108 @@ prove_stdout_logging() {
     # docker logs merges stdout and stderr. A foreground docker run keeps the
     # attached streams separate, so redirect them to distinct files and prove
     # that Postfix maillog lines arrive on stdout without any syslog socket.
-    docker run --rm \
+    # Startup and termination each get their own deadline: poll for the
+    # daemon-start line instead of sleeping a fixed delay, and require the
+    # foreground client to exit after docker stop within a bounded window.
+    # The named container is tracked by cleanup on every exit path.
+    stdout_proof_container=postfix-e2e-stdout-$(basename "$work")
+    python3 - "$stdout_proof_container" "$work" \
+        "${STDOUT_PROOF_START_TIMEOUT:-30}" "${STDOUT_PROOF_STOP_TIMEOUT:-15}" \
+        -- docker run \
+        --name "$stdout_proof_container" \
         --volume "$work/config/main.cf:/etc/postfix/main.cf:ro" \
         --volume "$work/queue:/var/spool/postfix" \
         --volume "$work/data:/var/lib/postfix" \
-        "$image" sh -c \
-        'postfix start-fg & pid=$!; sleep 2; postfix stop >/dev/null 2>&1 || true; wait "$pid" || true; exit 0' \
-        >"$work/postfix-stdout.log" 2>"$work/postfix-stderr.log"
-    grep -q 'postfix/master\[.*\]: daemon started' "$work/postfix-stdout.log" || {
-        echo "no Postfix daemon log line on stdout" >&2
-        exit 1
-    }
-    if grep -q 'postfix/master\[.*\]: daemon started' "$work/postfix-stderr.log"; then
-        echo "Postfix daemon log line leaked to stderr" >&2
-        exit 1
-    fi
+        "$image" <<'PY'
+import pathlib
+import re
+import subprocess
+import sys
+import time
+
+container, work, start_timeout, stop_timeout = (
+    sys.argv[1], pathlib.Path(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4])
+)
+separator = sys.argv.index("--")
+command = sys.argv[separator + 1:]
+if not command:
+    raise SystemExit("stdout-proof launch command is empty")
+
+stdout_path = work / "postfix-stdout.log"
+stderr_path = work / "postfix-stderr.log"
+daemon_started = re.compile(r"postfix/master\[.*\]: daemon started")
+# Leave a small margin inside the stop deadline for the attached client to
+# notice that the container has exited.
+grace = max(1, int(stop_timeout) - 2)
+
+
+def run(args, timeout):
+    return subprocess.run(
+        args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        timeout=timeout, check=False,
+    )
+
+
+def read(path):
+    return path.read_text(errors="replace") if path.exists() else ""
+
+
+with stdout_path.open("wb") as out, stderr_path.open("wb") as err:
+    proc = subprocess.Popen(command, stdout=out, stderr=err)
+    try:
+        deadline = time.monotonic() + start_timeout
+        started = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise SystemExit(
+                    "stdout-proof container exited before daemon start (exit %s)"
+                    % proc.returncode
+                )
+            if daemon_started.search(read(stdout_path)):
+                started = True
+                break
+            time.sleep(0.1)  # poll interval, not a fixed startup delay
+        if not started:
+            raise SystemExit(
+                "no Postfix daemon-start log line on stdout within %gs" % start_timeout
+            )
+
+        stopping = run(["docker", "stop", "--time", str(grace), container], stop_timeout)
+        if stopping.returncode != 0:
+            raise SystemExit(
+                "docker stop failed: %s" % stopping.stdout.decode(errors="replace")
+            )
+        try:
+            code = proc.wait(timeout=stop_timeout)
+        except subprocess.TimeoutExpired:
+            raise SystemExit(
+                "stdout-proof container did not terminate within %gs" % stop_timeout
+            )
+        if code not in (0, 143):
+            raise SystemExit("unexpected stdout-proof exit code: %s" % code)
+
+        oom = run(["docker", "inspect", "--format", "{{.State.OOMKilled}}", container],
+                  stop_timeout).stdout.decode(errors="replace").strip()
+        if oom != "false":
+            raise SystemExit("stdout-proof container was OOM-killed")
+        logs = run(["docker", "logs", container], stop_timeout).stdout.decode(errors="replace")
+        if "stopping the Postfix mail system" not in logs:
+            raise SystemExit("no graceful-shutdown log line for stdout proof")
+        if daemon_started.search(read(stderr_path)):
+            raise SystemExit("Postfix daemon log line leaked to stderr")
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+        run(["docker", "rm", "-f", container], stop_timeout)
+PY
     echo "stdout-only Postfix logging proven (no syslog socket mounted)"
 }
 
