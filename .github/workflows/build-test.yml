@@ -4,8 +4,11 @@ name: Build and test (reusable)
 # `python3 scripts/manifest.py list-supported`, so a 3.11-only manifest yields
 # one job and adding 3.8-3.11 expands it without editing this file.
 #
-# No credentials are used here: the image is built locally with the same build
-# args as `make build` and never pushed to a registry.
+# No credentials are used here: the image is built locally and never pushed to
+# a registry. BASE_IMAGE comes from the pinned Makefile value; the source
+# mirror, key file and fingerprint come from the validated manifest via
+# scripts/manifest.py. All three are passed explicitly to every build so a
+# manifest rotation cannot be silently ignored in CI.
 
 on:
   workflow_call:
@@ -35,6 +38,9 @@ jobs:
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       versions: ${{ steps.matrix.outputs.versions }}
+      source_mirror: ${{ steps.source.outputs.mirror }}
+      source_key_file: ${{ steps.source.outputs.key_file }}
+      source_fingerprint: ${{ steps.source.outputs.fingerprint }}
     steps:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -44,6 +50,15 @@ jobs:
         uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
           python-version: '3.12'
+      - name: Resolve manifest source build args
+        id: source
+        run: |
+          set -eu
+          {
+            echo "mirror=$(python3 scripts/manifest.py source-base-url)"
+            echo "key_file=$(python3 scripts/manifest.py source-gpg-key)"
+            echo "fingerprint=$(python3 scripts/manifest.py source-gpg-fingerprint)"
+          } >> "$GITHUB_OUTPUT"
       - name: Generate matrix
         id: matrix
         env:
@@ -80,14 +95,24 @@ jobs:
           VERSION: ${{ matrix.version }}
           SHA256: ${{ matrix.sha256 }}
           IMAGE: ${{ matrix.image }}
+          MIRROR: ${{ needs.prepare.outputs.source_mirror }}
+          KEY_FILE: ${{ needs.prepare.outputs.source_key_file }}
+          FINGERPRINT: ${{ needs.prepare.outputs.source_fingerprint }}
         run: |
+          set -eu
           # Keep the Makefile's pinned base image as the single source of truth.
           base_image=$(sed -n 's/^BASE_IMAGE ?= //p' Makefile)
           [ -n "$base_image" ] || { echo 'no BASE_IMAGE in Makefile' >&2; exit 1; }
+          for value in "$MIRROR" "$KEY_FILE" "$FINGERPRINT"; do
+            [ -n "$value" ] || { echo 'manifest source build args are empty; refusing to use Dockerfile defaults' >&2; exit 1; }
+          done
           DOCKER_BUILDKIT=1 docker build \
             --build-arg BASE_IMAGE="$base_image" \
             --build-arg POSTFIX_VERSION="$VERSION" \
             --build-arg POSTFIX_SHA256="$SHA256" \
+            --build-arg POSTFIX_MIRROR="$MIRROR" \
+            --build-arg POSTFIX_KEY_FILE="$KEY_FILE" \
+            --build-arg POSTFIX_FINGERPRINT="$FINGERPRINT" \
             --tag "$IMAGE" \
             .
       - name: Verify version and end-to-end behavior
