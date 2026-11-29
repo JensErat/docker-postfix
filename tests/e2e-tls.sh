@@ -98,13 +98,26 @@ for key in smtpd_tls_protocols smtpd_tls_mandatory_protocols; do
 done
 echo "TLS protocol floor >=TLSv1.2 confirmed"
 
-python3 - "$work/tls/cert.pem" "$tls_port" "$encrypt_port" <<'PY'
+python3 - "$work/tls/cert.pem" "$tls_port" "$encrypt_port" "$container" <<'PY'
 import smtplib
 import ssl
+import subprocess
 import sys
 import warnings
 
-cert, starttls_port, encrypt_port = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+cert, starttls_port, encrypt_port, container = (
+    sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+)
+
+
+def docker_logs():
+    result = subprocess.run(
+        ["docker", "logs", container],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+    )
+    return result.stdout.decode("utf-8", errors="replace")
 
 # Trust only our generated self-signed certificate; hostname is intentionally
 # not checked because the client connects to 127.0.0.1 while CN=localhost.
@@ -124,22 +137,62 @@ with smtplib.SMTP("127.0.0.1", starttls_port, timeout=10) as client:
 print("STARTTLS handshake succeeded (%s)" % version)
 
 # 1b. A legacy-only client must not complete a handshake. Modern OpenSSL
-# clients may reject TLS 1.0/1.1 locally; either way the test must not accept
-# them. The configured protocol floor is asserted above.
+# security levels refuse TLS 1.0/1.1 on the client side, so an arbitrary
+# SSLError/OSError would prove nothing. Force a genuine legacy ClientHello
+# with an explicit low security level, then require either a protocol-version
+# alert from the handshake or a Postfix TLS rejection in the server logs.
 with warnings.catch_warnings():
     warnings.simplefilter("ignore", DeprecationWarning)
     legacy = ssl.create_default_context(cafile=cert)
     legacy.check_hostname = False
     legacy.minimum_version = ssl.TLSVersion.TLSv1
     legacy.maximum_version = ssl.TLSVersion.TLSv1_1
+    try:
+        legacy.set_ciphers("DEFAULT:@SECLEVEL=0")
+    except ssl.SSLError:
+        legacy.set_ciphers("ALL:@SECLEVEL=0")
+
+logs_before = docker_logs()
+legacy_error = None
 try:
     with smtplib.SMTP("127.0.0.1", starttls_port, timeout=10) as client:
         client.ehlo()
+        if "starttls" not in client.esmtp_features:
+            raise SystemExit("STARTTLS not advertised for downgrade probe")
         client.starttls(context=legacy)
-except (ssl.SSLError, smtplib.SMTPException, OSError):
-    print("TLS 1.0/1.1 downgrade rejected")
-else:
+except Exception as exc:  # classified by alert content / server logs below
+    legacy_error = exc
+
+if legacy_error is None:
     raise SystemExit("TLS 1.0/1.1 handshake unexpectedly succeeded")
+
+detail = "%s: %s" % (type(legacy_error).__name__, legacy_error)
+alert_tokens = (
+    "protocol version",
+    "unsupported protocol",
+    "version not supported",
+    "no protocols available",
+)
+client_alert = any(token in detail.lower() for token in alert_tokens)
+logs_after = docker_logs()
+new_logs = logs_after[len(logs_before):] if logs_after.startswith(logs_before) else logs_after
+server_lines = [
+    line for line in new_logs.splitlines()
+    if any(token in line.lower() for token in (
+        "ssl_accept error",
+        "unsupported protocol",
+        "protocol version",
+        "tlsv1 alert",
+        "tls library problem",
+    ))
+]
+if not client_alert and not server_lines:
+    raise SystemExit(
+        "TLS 1.0/1.1 probe failed without server rejection evidence "
+        "(client error: %s; new server log lines: %r)" % (detail, server_lines)
+    )
+evidence = server_lines[0] if server_lines else detail
+print("TLS 1.0/1.1 downgrade rejected by server (%s)" % evidence)
 
 # 2. Mandatory encrypt service: plaintext MAIL FROM must be refused before
 #    STARTTLS with the documented 5.7.0 status, then accepted afterwards.
