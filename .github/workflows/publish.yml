@@ -7,15 +7,24 @@ name: Publish images
 #
 # Safety contract:
 #   1. Build ONE candidate per matrix entry, resolve its digest, pull that exact
-#      digest, and run every test against `repository@digest`.
+#      digest, and run every test against `repository@digest`. Source build args
+#      (mirror, key file and fingerprint) come from versions/postfix.json via
+#      scripts/manifest.py in `prepare`; no Dockerfile default is trusted.
 #   2. Build jobs push immutable, run-scoped tags and emit one digest artifact
 #      each. The current run attempt is resolved at push/emit time and carried
 #      in artifact names, so a partial re-run cannot silently reuse a stale
-#      attempt's "immutable" tag.
+#      attempt's "immutable" tag. FULL RERUNS ARE REQUIRED: re-running only the
+#      failed jobs reuses the old `prepare` output while builds use the new
+#      attempt. The promoter refuses such a run when the attempt's expected
+#      matrix artifact is missing and tells the operator to re-run all jobs.
+#      Mixed-attempt artifacts are rejected even when the matrix is present.
 #   3. A separate promoter runs only after EVERY matrix entry (and the
 #      attestation job) succeeded, and moves aliases from digests only. Live
 #      promotion additionally requires an attestation success, not a skip or a
-#      cancellation.
+#      cancellation, and requires the promoted commit to be the current main
+#      head. A rerun of an old run must not move aliases backward. Monotonic
+#      registry version checks and an explicit rollback mode are deferred to
+#      issue #19.
 #   4. Live work (push/attest/promote) is gated on refs/heads/main. Anywhere
 #      else - including a manual dispatch - resolves to dry_run=true.
 #
@@ -59,6 +68,9 @@ jobs:
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       dry_run: ${{ steps.mode.outputs.dry_run }}
+      source_mirror: ${{ steps.source.outputs.mirror }}
+      source_key_file: ${{ steps.source.outputs.key_file }}
+      source_fingerprint: ${{ steps.source.outputs.fingerprint }}
     steps:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -91,6 +103,18 @@ jobs:
           python3 scripts/tags.py --self-test
           python3 .github/scripts/publish-matrix.py --self-test
           python3 .github/scripts/promote-tags.py --self-test
+      # Resolve the source metadata once, from the same validated manifest that
+      # produced the matrix. Build jobs must pass these values explicitly so a
+      # mirror/key rotation in the manifest cannot be silently ignored in CI.
+      - name: Resolve manifest source build args
+        id: source
+        run: |
+          set -eu
+          {
+            echo "mirror=$(python3 scripts/manifest.py source-base-url)"
+            echo "key_file=$(python3 scripts/manifest.py source-gpg-key)"
+            echo "fingerprint=$(python3 scripts/manifest.py source-gpg-fingerprint)"
+          } >> "$GITHUB_OUTPUT"
       - name: Generate matrix
         id: matrix
         env:
@@ -146,6 +170,16 @@ jobs:
           base_image=$(sed -n 's/^BASE_IMAGE ?= //p' Makefile)
           [ -n "$base_image" ] || { echo 'no BASE_IMAGE in Makefile' >&2; exit 1; }
           echo "BASE_IMAGE=$base_image" >> "$GITHUB_ENV"
+      - name: Require manifest source build args
+        env:
+          MIRROR: ${{ needs.prepare.outputs.source_mirror }}
+          KEY_FILE: ${{ needs.prepare.outputs.source_key_file }}
+          FINGERPRINT: ${{ needs.prepare.outputs.source_fingerprint }}
+        run: |
+          set -eu
+          for value in "$MIRROR" "$KEY_FILE" "$FINGERPRINT"; do
+            [ -n "$value" ] || { echo 'manifest source build args are empty; refusing to use Dockerfile defaults' >&2; exit 1; }
+          done
       - name: Resolve immutable tag from scripts/tags.py
         id: tags
         env:
@@ -186,6 +220,9 @@ jobs:
             BASE_IMAGE=${{ env.BASE_IMAGE }}
             POSTFIX_VERSION=${{ matrix.version }}
             POSTFIX_SHA256=${{ matrix.sha256 }}
+            POSTFIX_MIRROR=${{ needs.prepare.outputs.source_mirror }}
+            POSTFIX_KEY_FILE=${{ needs.prepare.outputs.source_key_file }}
+            POSTFIX_FINGERPRINT=${{ needs.prepare.outputs.source_fingerprint }}
           provenance: mode=max
           sbom: true
           cache-from: type=gha,scope=${{ matrix.key }}
@@ -202,6 +239,9 @@ jobs:
             BASE_IMAGE=${{ env.BASE_IMAGE }}
             POSTFIX_VERSION=${{ matrix.version }}
             POSTFIX_SHA256=${{ matrix.sha256 }}
+            POSTFIX_MIRROR=${{ needs.prepare.outputs.source_mirror }}
+            POSTFIX_KEY_FILE=${{ needs.prepare.outputs.source_key_file }}
+            POSTFIX_FINGERPRINT=${{ needs.prepare.outputs.source_fingerprint }}
           load: true
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.tags.outputs.unique }}
           cache-from: type=gha,scope=${{ matrix.key }}
@@ -374,6 +414,29 @@ jobs:
           python-version: '3.12'
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # A rerun keeps the original github.sha. Without this preflight an old
+      # full run could win the local alias election and move `latest` or a
+      # major alias backward after a newer release was published. Monotonic
+      # registry version checks and an explicit rollback mode are deferred to
+      # issue #19; this check is the only backward-movement guard for now.
+      - name: Require promoted commit to be current main head
+        if: ${{ needs.prepare.outputs.dry_run != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PROMOTED_SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          main_sha=$(gh api "repos/$REPOSITORY/branches/main" --jq .commit.sha) || {
+            echo '::error::cannot read the current main head via the GitHub API' >&2
+            exit 1
+          }
+          if [ "$PROMOTED_SHA" != "$main_sha" ]; then
+            echo "::error::refusing to promote commit $PROMOTED_SHA: current main head is $main_sha" >&2
+            echo '::error::a rerun of an older workflow run must not move mutable aliases backward; start a fresh publish run from the current main head' >&2
+            exit 1
+          fi
+          echo "promoted commit matches current main head: $main_sha"
       - name: Log in to GHCR
         if: ${{ needs.prepare.outputs.dry_run != 'true' && github.ref == 'refs/heads/main' }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -381,16 +444,43 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # `continue-on-error` lets the guard below turn a missing attempt-scoped
+      # artifact into an actionable "re-run all jobs" message instead of the
+      # download action's generic failure.
       - name: Download expected matrix
+        continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: publish-matrix-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/expected
       - name: Download digest artifacts
+        continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: digest-*-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/digests
+      # Recovery model: FULL RERUNS ONLY. A partial "re-run failed jobs" reuses
+      # the successful prepare output from the earlier attempt while the build
+      # jobs emit artifacts named for the current attempt. There is then no
+      # expected matrix artifact for this attempt, so refuse to promote and
+      # tell the operator to re-run all jobs. promote-tags.py keeps the
+      # mixed-attempt rejection as a second line of defence.
+      - name: Require a complete artifact set for this attempt
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -eu
+          expected="$RUNNER_TEMP/expected/matrix.json"
+          if [ ! -s "$expected" ]; then
+            echo "::error::missing expected matrix artifact publish-matrix-a${ATTEMPT} for attempt ${ATTEMPT}" >&2
+            echo '::error::partial re-runs are not supported: re-run ALL jobs of this workflow (or start a new run) so prepare and every build share the current attempt' >&2
+            exit 1
+          fi
+          if [ -z "$(find "$RUNNER_TEMP/digests" -name digest.json -print -quit 2>/dev/null)" ]; then
+            echo "::error::no digest artifacts matching digest-*-a${ATTEMPT} for attempt ${ATTEMPT}" >&2
+            echo '::error::partial re-runs are not supported: re-run ALL jobs of this workflow (or start a new run) so prepare and every build share the current attempt' >&2
+            exit 1
+          fi
       - name: Promote aliases from tested digests
         env:
           DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
