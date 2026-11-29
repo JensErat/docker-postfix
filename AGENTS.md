@@ -37,7 +37,7 @@ Do not change these interfaces without updating tests and documentation:
 
 - `python3 scripts/manifest.py latest-version`
 - `python3 scripts/manifest.py latest-sha256`
-- `python3 scripts/tags.py --version ... --flavor ... --branch ... --run-number ... --run-attempt ...`
+- `python3 scripts/tags.py --version ... --flavor ... --branch ... --run-number ... --run-attempt ... [--mode build|all]`
 - `tests/e2e.sh <image-ref>`
 - Docker build arguments `BASE_IMAGE`, `POSTFIX_VERSION`, and `POSTFIX_SHA256`
 - Make targets `check`, `build`, `e2e`, and `test`

@@ -101,7 +101,12 @@ def parse_index(html: str) -> dict[str, set[str]]:
             f"parser drift: unexpected '{SECTIONS[0]}' heading: {parser.headings['stable']!r}"
         )
     past_title = parser.headings["past"].lower()
-    if "supported" not in past_title and "past" not in past_title:
+    negations = ("no longer supported", "not supported", "unsupported")
+    if any(phrase in past_title for phrase in negations):
+        raise AuditError(
+            f"support-semantic drift: '{SECTIONS[1]}' section is no longer supported: {parser.headings['past']!r}"
+        )
+    if "past" not in past_title or "supported" not in past_title:
         raise AuditError(
             f"parser drift: unexpected '{SECTIONS[1]}' heading: {parser.headings['past']!r}"
         )
@@ -215,6 +220,14 @@ def self_test() -> int:
         pass
     else:
         raise AssertionError("renamed section anchors were accepted (drift not detected)")
+
+    unsupported = (FIXTURES / "upstream-index-unsupported.html").read_text(encoding="utf-8")
+    try:
+        parse_index(unsupported)
+    except AuditError:
+        pass
+    else:
+        raise AssertionError("a 'no longer supported' past section was accepted as supported")
 
     empty = '<h2><a name="stable">Stable</a></h2><h2><a name="past">Supported</a></h2>'
     try:

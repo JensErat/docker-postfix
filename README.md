@@ -55,9 +55,12 @@ Tags come from `scripts/tags.py` and stay SemVer-compatible:
 
 ```sh
 python3 scripts/tags.py --version 3.11.8 --flavor standard --branch 3.11 --run-number 42 --run-attempt 1
-# ["3.11.8-42.1", "3.11.8", "3.11", "3"]
+# ["3.11.8-42.1"]                         immutable build tag (default)
 
-python3 scripts/tags.py --version 3.11.8 --flavor dev --branch 3.11 --run-number 42 --run-attempt 1
+python3 scripts/tags.py --version 3.11.8 --flavor standard --branch 3.11 --run-number 42 --run-attempt 1 --mode all --latest
+# ["3.11.8-42.1", "3.11.8", "3.11", "3", "latest"]
+
+python3 scripts/tags.py --version 3.11.8 --flavor dev --branch 3.11 --run-number 42 --run-attempt 1 --mode all
 # ["3.11.8-dev.42.1", "3.11.8-dev"]
 ```
 

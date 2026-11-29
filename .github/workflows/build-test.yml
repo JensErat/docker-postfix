@@ -90,8 +90,7 @@ jobs:
             --build-arg POSTFIX_SHA256="$SHA256" \
             --tag "$IMAGE" \
             .
-      - name: Check reported version
-        if: matrix.e2e != 'true'
+      - name: Verify version and end-to-end behavior
         env:
           VERSION: ${{ matrix.version }}
           IMAGE: ${{ matrix.image }}
@@ -99,10 +98,4 @@ jobs:
           reported=$(docker run --rm "$IMAGE" postconf mail_version | awk '{print $NF}')
           echo "reported postfix version: $reported (expected $VERSION)"
           [ "$reported" = "$VERSION" ]
-      - name: End-to-end test
-        # tests/e2e.sh asserts `manifest.py latest-version`; only the latest
-        # matrix entry can satisfy that assertion today.
-        if: matrix.e2e == 'true'
-        env:
-          IMAGE: ${{ matrix.image }}
-        run: tests/e2e.sh "$IMAGE"
+          sh scripts/e2e-for-version.sh "$VERSION" "$IMAGE"

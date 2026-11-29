@@ -29,4 +29,4 @@ jobs:
       - name: Parser fixture self-test
         run: python3 scripts/check-upstream.py --self-test
       - name: Fetch and audit upstream index
-        run: python3 scripts/check-upstream.py --fetch --manifest versions/postfix.json
+        run: python3 scripts/check-upstream.py --fetch --manifest versions/postfix.json --fail-on-support-change

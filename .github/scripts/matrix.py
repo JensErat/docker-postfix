@@ -41,10 +41,6 @@ def main() -> int:
         raise ValueError(f"invalid flavor: {args.flavor!r}")
 
     releases = supported_releases()
-    latest = max(
-        releases,
-        key=lambda release: tuple(int(part) for part in release["version"].split(".")),
-    )
     include = []
     for release in releases:
         version = release["version"]
@@ -55,9 +51,6 @@ def main() -> int:
                 "sha256": release["sha256"],
                 "flavor": args.flavor,
                 "image": f"{args.image_prefix}:{version}-{args.flavor}",
-                # tests/e2e.sh asserts manifest.py latest-version, so only the
-                # latest entry may run it until that harness accepts a version.
-                "e2e": str(release is latest).lower(),
             }
         )
 

@@ -85,17 +85,37 @@ def manifest_source_url(root: Path, problems: list[str]) -> str | None:
         return None
 
 
+def logical_instructions(dockerfile: str) -> list[str]:
+    """Join continued Dockerfile instructions and drop comments/blank lines."""
+    instructions: list[str] = []
+    parts: list[str] = []
+    for raw in dockerfile.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        continued = line.endswith("\\")
+        parts.append(line[:-1].strip() if continued else line)
+        if not continued:
+            instructions.append(" ".join(part for part in parts if part))
+            parts = []
+    if parts:
+        instructions.append(" ".join(part for part in parts if part))
+    return instructions
+
+
 def oci_license_values(dockerfile: str) -> dict[str, list[str]]:
-    """Map Dockerfile stage names to OCI license label values."""
+    """Map Dockerfile stage names to real OCI license LABEL values."""
     stages: dict[str, list[str]] = {}
     current: str | None = None
-    for line in dockerfile.splitlines():
-        from_match = FROM_RE.match(line)
+    for instruction in logical_instructions(dockerfile):
+        from_match = FROM_RE.match(instruction)
         if from_match:
             current = from_match.group(1) or "<unnamed>"
             stages.setdefault(current, [])
             continue
-        label_match = LABEL_RE.search(line)
+        if not re.match(r"^LABEL\s+", instruction, re.IGNORECASE):
+            continue
+        label_match = LABEL_RE.search(instruction)
         if label_match and current is not None:
             value = next(group for group in label_match.groups() if group is not None)
             stages[current].append(value.strip())
@@ -194,6 +214,18 @@ def self_test() -> None:
         problems = verify(root)
         assert any("dev stage" in problem for problem in problems), problems
         assert any("runtime stage" in problem for problem in problems), problems
+
+        fixtures(root)
+        fake_labels = (
+            "FROM debian:13-slim AS runtime\n"
+            f"# LABEL {OCI_LICENSE_KEY}=\"{EXPECTED_LABEL}\"\n"
+            f"RUN echo 'LABEL {OCI_LICENSE_KEY}=\"{EXPECTED_LABEL}\"' >/dev/null\n"
+            "FROM runtime AS dev\n"
+        )
+        (root / DOCKERFILE).write_text(fake_labels, encoding="utf-8")
+        problems = verify(root)
+        assert any("runtime stage" in problem for problem in problems), problems
+        assert any("dev stage" in problem for problem in problems), problems
 
 
 def main() -> int:
