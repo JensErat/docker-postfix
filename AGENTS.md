@@ -1,0 +1,61 @@
+# AGENTS.md
+
+## Project
+
+This repository builds containerized Postfix images directly from verified upstream source tarballs. The initial platform is `linux/amd64`; `linux/arm64` is a recorded follow-up target.
+
+Supported upstream branches are defined in `versions/postfix.json`. Do not add out-of-support Postfix branches without an explicit decision.
+
+## Golden path
+
+```sh
+make check    # manifest, tag, shell, and Python validation
+make build    # build the current standard image
+make e2e      # run the isolated SMTP end-to-end test
+make test     # all of the above
+```
+
+Use `docker buildx` for publishing work. Use plain `make build` for local iteration.
+
+## Repository map
+
+- `Dockerfile` — multi-stage source build and runtime image
+- `versions/postfix.json` — supported releases, checksums, and signer metadata
+- `keys/wietse.gpg` — pinned upstream signing key
+- `scripts/manifest.py` — manifest reader/validator and build-matrix source
+- `scripts/tags.py` — SemVer-compatible tag generator
+- `scripts/fetch-postfix.sh` — signed source downloader
+- `scripts/docker-entrypoint.sh` — foreground runtime entrypoint
+- `config/` — Postfix configuration mounted into the image
+- `tests/` — end-to-end harness and SMTP sink
+- `LICENSE` — upstream dual-license text
+- `NOTICE` — attribution and source-availability notice
+
+## Contracts
+
+Do not change these interfaces without updating tests and documentation:
+
+- `python3 scripts/manifest.py latest-version`
+- `python3 scripts/manifest.py latest-sha256`
+- `python3 scripts/tags.py --version ... --flavor ... --branch ... --run-number ... --run-attempt ...`
+- `tests/e2e.sh <image-ref>`
+- Docker build arguments `BASE_IMAGE`, `POSTFIX_VERSION`, and `POSTFIX_SHA256`
+- Make targets `check`, `build`, `e2e`, and `test`
+
+## Change rules
+
+- Use Conventional Commits, for example `feat(build): add Postfix 3.10` or `fix(runtime): preserve queue permissions`.
+- Keep one owner per write-critical file. Do not concurrently edit `Dockerfile`, `Makefile`, or workflow files in different agents.
+- Update source versions through `versions/postfix.json`; never hand-edit checksums without verifying the upstream signature.
+- Keep GPG and SHA-256 verification fail-closed.
+- Do not install a distro Postfix package. Build from upstream source.
+- Do not run Postfix as a non-root container user; the upstream master starts privileged and drops privileges for workers.
+- Do not use `--privileged`, host mounts, or the Docker socket.
+- Do not add generic `dev` or branch-level `3.11-dev` tags; dev tags must remain SemVer-compatible.
+- Do not move mutable registry aliases from build jobs. Publishing owns alias promotion.
+- Update `README.md`, `AGENTS.md`, and tests when behavior changes.
+- Search Hindsight pages before non-trivial changes. Correct stale memory with a `Correction:` document when verified wrong.
+
+## Parallel work
+
+Milestone 1 is bootstrap-only and owned by the lead. Later milestones may use separate worktrees with disjoint write scopes. Every delegated task must return changed files, tests run, commits created, and unresolved risks.
