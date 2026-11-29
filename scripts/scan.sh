@@ -85,7 +85,9 @@ PY
         :
     else
         echo "SBOM: skipped - generation failed; see $outdir/sbom.err" >&2
-        [ -s "$outdir/sbom.err" ] && sed -n '1,5p' "$outdir/sbom.err" >&2 || true
+        if [ -s "$outdir/sbom.err" ]; then
+            sed -n '1,5p' "$outdir/sbom.err" >&2
+        fi
     fi
 fi
 
