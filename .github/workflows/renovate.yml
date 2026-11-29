@@ -1,0 +1,54 @@
+name: Renovate (dry-run)
+
+# Scheduled Renovate validation. This workflow is intentionally dry-run only:
+# it never creates, updates, labels or merges a PR. Enabling live Renovate is a
+# separate decision that also requires branch protection on the target branch
+# with the `ci-success` check required.
+#
+# Required repository secrets (used only here, never in pull_request builds):
+#   RENOVATE_APP_ID          - GitHub App ID with Contents: read access
+#   RENOVATE_APP_PRIVATE_KEY - PEM private key for that GitHub App
+# The App token is used for authenticated reads and rate limits during the
+# dry run. Checkout uses persist-credentials:false so no token is left in .git.
+
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: renovate-dry-run
+  cancel-in-progress: false
+
+jobs:
+  dry-run:
+    name: Validate config and dry-run
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Issue GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.RENOVATE_APP_ID }}
+          private-key: ${{ secrets.RENOVATE_APP_PRIVATE_KEY }}
+      - name: Validate Renovate configuration
+        run: >-
+          npx --yes --package renovate@44.170.0
+          renovate-config-validator .github/renovate.json5
+      - name: Run Renovate dry run
+        env:
+          RENOVATE_TOKEN: ${{ steps.app-token.outputs.token }}
+          LOG_LEVEL: info
+        run: >-
+          npx --yes renovate@44.170.0
+          --dry-run=full
+          --platform=github
+          --token="$RENOVATE_TOKEN"
+          JensErat/docker-postfix
