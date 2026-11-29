@@ -1,0 +1,19 @@
+docker-postfix
+Copyright (c) 2026 Jens Erat and contributors
+
+This project is not affiliated with or endorsed by the Postfix project.
+
+The Postfix software included in the image is copyrighted by Wietse Venema,
+IBM Corporation, and other contributors. It is distributed under the Eclipse
+Public License 2.0 or the IBM Public License 1.0, at the recipient's choice.
+
+Upstream source availability:
+  https://postfix.mirrors.ovh.net/postfix-release/
+  https://www.postfix.org/download.html
+
+Build recipes and configuration for these images are available at:
+  https://github.com/JensErat/docker-postfix
+
+Exact source tarball URLs and SHA-256 digests are recorded in
+versions/postfix.json. The corresponding detached GPG signatures are verified
+during every build using the pinned public key in keys/wietse.gpg.

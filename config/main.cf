@@ -1,0 +1,15 @@
+# Minimal safe defaults for a containerized Postfix relay.
+maillog_file = /dev/stdout
+
+# Do not inherit Docker bridge networks as trusted relay clients.
+mynetworks = 127.0.0.0/8, [::1]/128
+smtpd_relay_restrictions = permit_mynetworks, reject_unauth_destination
+
+mydestination = $myhostname, localhost.$mydomain, localhost
+inet_interfaces = all
+inet_protocols = all
+
+default_database_type = lmdb
+
+smtpd_tls_security_level = may
+smtp_tls_security_level = may
