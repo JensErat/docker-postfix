@@ -8,7 +8,10 @@
 # never modified.
 set -eu
 
-repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+repo=$(
+    unset CDPATH
+    cd -- "$(dirname -- "$0")/.." && pwd
+)
 version=${1:?usage: e2e-for-version.sh <version> <image-ref>}
 image=${2:?usage: e2e-for-version.sh <version> <image-ref>}
 
