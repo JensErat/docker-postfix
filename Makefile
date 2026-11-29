@@ -31,6 +31,7 @@ check:
 	python3 scripts/manifest.py check
 	python3 scripts/manifest.py self-test
 	python3 scripts/check-license.py
+	python3 scripts/check-license.py --self-test
 	python3 scripts/tags.py --self-test
 	python3 scripts/check-upstream.py --self-test
 	python3 .github/scripts/publish-matrix.py --self-test
@@ -73,7 +74,9 @@ test: check build e2e e2e-tls scan
 # stay SemVer-compatible; no mutable or branch-level dev aliases are added.
 build-all:
 	@set -eu; \
-	$(MATRIX_CMD) | while read -r version branch sha256; do \
+	matrix=$$($(MATRIX_CMD)); \
+	[ -n "$$matrix" ] || { echo "empty or failed supported-version matrix" >&2; exit 1; }; \
+	printf '%s\n' "$$matrix" | while read -r version branch sha256; do \
 		[ -n "$$version" ] || continue; \
 		standard_tag=$$($(TAGS) --version "$$version" --flavor standard --branch "$$branch" \
 			--run-number $(RUN_NUMBER) --run-attempt $(RUN_ATTEMPT) | $(FIRST_TAG)); \
@@ -107,7 +110,9 @@ build-all:
 # per-version helper to validate older releases against their own version.
 e2e-all: build-all
 	@set -eu; \
-	$(MATRIX_CMD) | while read -r version branch sha256; do \
+	matrix=$$($(MATRIX_CMD)); \
+	[ -n "$$matrix" ] || { echo "empty or failed supported-version matrix" >&2; exit 1; }; \
+	printf '%s\n' "$$matrix" | while read -r version branch sha256; do \
 		[ -n "$$version" ] || continue; \
 		standard_tag=$$($(TAGS) --version "$$version" --flavor standard --branch "$$branch" \
 			--run-number $(RUN_NUMBER) --run-attempt $(RUN_ATTEMPT) | $(FIRST_TAG)); \

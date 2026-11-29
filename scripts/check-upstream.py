@@ -101,14 +101,13 @@ def parse_index(html: str) -> dict[str, set[str]]:
             f"parser drift: unexpected '{SECTIONS[0]}' heading: {parser.headings['stable']!r}"
         )
     past_title = parser.headings["past"].lower()
-    negations = ("no longer supported", "not supported", "unsupported")
-    if any(phrase in past_title for phrase in negations):
+    normalized = " ".join(past_title.split())
+    # Fail closed: only the known positive upstream wording is accepted. Any
+    # negation or rewording must be reviewed before we treat the section as
+    # still supported.
+    if normalized != "past stable releases (still supported)":
         raise AuditError(
-            f"support-semantic drift: '{SECTIONS[1]}' section is no longer supported: {parser.headings['past']!r}"
-        )
-    if "past" not in past_title or "supported" not in past_title:
-        raise AuditError(
-            f"parser drift: unexpected '{SECTIONS[1]}' heading: {parser.headings['past']!r}"
+            f"support-semantic drift: unexpected '{SECTIONS[1]}' heading: {parser.headings['past']!r}"
         )
 
     for section, versions in parser.versions.items():
@@ -228,6 +227,21 @@ def self_test() -> int:
         pass
     else:
         raise AssertionError("a 'no longer supported' past section was accepted as supported")
+
+    positive_heading = "Past stable releases (still supported)"
+    for variant in (
+        "Past stable releases (no longer actively supported)",
+        "Past stable releases (not currently supported)",
+        "Past stable releases (formerly supported)",
+        "Past releases with support",
+    ):
+        drifted = good.replace(positive_heading, variant)
+        try:
+            parse_index(drifted)
+        except AuditError:
+            pass
+        else:
+            raise AssertionError(f"rewritten support heading was accepted: {variant!r}")
 
     empty = '<h2><a name="stable">Stable</a></h2><h2><a name="past">Supported</a></h2>'
     try:
