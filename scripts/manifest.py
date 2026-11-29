@@ -75,8 +75,12 @@ def validate(data: dict) -> None:
         raise ValueError("source.baseUrl must not contain userinfo")
     if parsed.query or parsed.fragment:
         raise ValueError("source.baseUrl must not contain a query or fragment")
-    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in base_url):
-        raise ValueError("source.baseUrl must not contain control characters")
+    if any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in base_url):
+        raise ValueError("source.baseUrl must not contain whitespace or control characters")
+    if "?" in base_url or "#" in base_url:
+        raise ValueError("source.baseUrl must not contain query or fragment delimiters")
+    if ":" in parsed.netloc and parsed.port is None:
+        raise ValueError("source.baseUrl must not contain an empty explicit port")
     hostname = parsed.hostname
     if not hostname or not re.fullmatch(
         r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*",
@@ -155,6 +159,9 @@ def self_test() -> None:
         {**valid, "source": {**valid["source"], "baseUrl": "https://example.test/base?x=1"}},
         {**valid, "source": {**valid["source"], "baseUrl": "https://example.test/base#frag"}},
         {**valid, "source": {**valid["source"], "baseUrl": "https://example.test:99999/base"}},
+        {**valid, "source": {**valid["source"], "baseUrl": " https://example.test/base"}},
+        {**valid, "source": {**valid["source"], "baseUrl": "https://example.test/base?#"}},
+        {**valid, "source": {**valid["source"], "baseUrl": "https://example.test:/base"}},
         {**valid, "source": {**valid["source"], "gpgFingerprint": "0" * 40}},
         {**valid, "source": {**valid["source"], "gpgKey": "../etc/passwd"}},
         {**valid, "releases": [{**valid["releases"][0], "sha256": "0" * 63}]},
