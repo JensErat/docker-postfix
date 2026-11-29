@@ -1,0 +1,342 @@
+name: Publish images
+
+# Release-safety pipeline. This workflow has NO pull_request trigger: PR builds
+# run .github/workflows/ci.yml with read-only permissions. Only the jobs that
+# actually push to GHCR request packages/write, and only the attestation job
+# requests id-token/write and attestations/write.
+#
+# Safety contract:
+#   1. Build and test every supported release in both flavors.
+#   2. Push each tested image ONCE under an immutable, run-scoped tag and
+#      record its digest. Build jobs never move an alias.
+#   3. A separate promotion job runs only after EVERY matrix job (and the
+#      attestation job) succeeded, and moves aliases from digests only.
+#   One failed matrix entry therefore cannot move `latest`, a branch, a major
+#   alias, or a dev version tag.
+#
+# workflow_dispatch dry_run=true builds and tests the full matrix, skips the
+# registry push, and exercises the promotion plan with deterministic fake
+# digests. It never needs GHCR credentials and never changes a mutable tag.
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '31 3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and validate everything without pushing or promoting
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-images
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: jenserat/docker-postfix
+  # Keep the matrix artifact download from colliding with buildx build records.
+  DOCKER_BUILD_RECORD_UPLOAD: 'false'
+
+jobs:
+  prepare:
+    name: Derive publish matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      dry_run: ${{ steps.mode.outputs.dry_run }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+      - name: Resolve dry-run mode
+        id: mode
+        env:
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$INPUT_DRY_RUN" = "true" ] || [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "dry_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "dry_run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Validate manifest, tags and promotion logic
+        run: |
+          python3 scripts/manifest.py check
+          python3 scripts/tags.py --self-test
+          python3 .github/scripts/publish-matrix.py --self-test
+          python3 .github/scripts/promote-tags.py --self-test
+      - name: Generate matrix
+        id: matrix
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          python3 .github/scripts/publish-matrix.py \
+            --run-number "$RUN_NUMBER" \
+            --run-attempt "$RUN_ATTEMPT" \
+            --repository "$IMAGE_NAME" > "$RUNNER_TEMP/matrix.json"
+          echo "matrix=$(jq -c . "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
+          jq . "$RUNNER_TEMP/matrix.json"
+      - name: Publish expected matrix artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: publish-matrix
+          path: ${{ runner.temp }}/matrix.json
+          if-no-files-found: error
+
+  build:
+    name: Build, test and push ${{ matrix.key }}
+    needs: prepare
+    permissions:
+      contents: read
+      packages: write # only used by the push step; skipped in dry-run mode
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Log in to GHCR
+        if: ${{ needs.prepare.outputs.dry_run != 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve pinned base image
+        run: |
+          base_image=$(sed -n 's/^BASE_IMAGE ?= //p' Makefile)
+          [ -n "$base_image" ] || { echo 'no BASE_IMAGE in Makefile' >&2; exit 1; }
+          echo "BASE_IMAGE=$base_image" >> "$GITHUB_ENV"
+      - name: Resolve immutable tag from scripts/tags.py
+        id: tags
+        env:
+          VERSION: ${{ matrix.version }}
+          FLAVOR: ${{ matrix.flavor }}
+          BRANCH: ${{ matrix.branch }}
+          RUN_NUMBER: ${{ matrix.run_number }}
+          RUN_ATTEMPT: ${{ matrix.run_attempt }}
+          LATEST: ${{ matrix.latest }}
+        run: |
+          set -- \
+            --version "$VERSION" \
+            --flavor "$FLAVOR" \
+            --branch "$BRANCH" \
+            --run-number "$RUN_NUMBER" \
+            --run-attempt "$RUN_ATTEMPT"
+          if [ "$LATEST" = "true" ]; then
+            set -- "$@" --latest
+          fi
+          python3 scripts/tags.py "$@" > "$RUNNER_TEMP/tags.json"
+          jq -e 'length > 0' "$RUNNER_TEMP/tags.json" > /dev/null
+          echo "unique=$(jq -r '.[0]' "$RUNNER_TEMP/tags.json")" >> "$GITHUB_OUTPUT"
+          echo "all=$(jq -c '.' "$RUNNER_TEMP/tags.json")" >> "$GITHUB_OUTPUT"
+      - name: Build image for testing (GHA cache)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          build-args: |
+            BASE_IMAGE=${{ env.BASE_IMAGE }}
+            POSTFIX_VERSION=${{ matrix.version }}
+            POSTFIX_SHA256=${{ matrix.sha256 }}
+          load: true
+          tags: postfix-publish:${{ matrix.key }}
+          cache-from: type=gha,scope=${{ matrix.key }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.key }}
+      - name: Verify exact Postfix version
+        env:
+          VERSION: ${{ matrix.version }}
+        run: |
+          reported=$(docker run --rm "postfix-publish:${{ matrix.key }}" \
+            postconf mail_version | awk '{print $NF}')
+          echo "reported postfix version: $reported (expected $VERSION)"
+          [ "$reported" = "$VERSION" ]
+      - name: End-to-end test
+        run: sh scripts/e2e-for-version.sh '${{ matrix.version }}' "postfix-publish:${{ matrix.key }}"
+      - name: TLS end-to-end test
+        run: tests/e2e-tls.sh "postfix-publish:${{ matrix.key }}"
+      - name: SBOM and vulnerability scan
+        env:
+          SCAN_OUTPUT_DIR: ${{ runner.temp }}/scan
+        run: scripts/scan.sh "postfix-publish:${{ matrix.key }}"
+      - name: Push immutable image by digest (OCI, provenance and SBOM)
+        id: push
+        if: ${{ needs.prepare.outputs.dry_run != 'true' }}
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          build-args: |
+            BASE_IMAGE=${{ env.BASE_IMAGE }}
+            POSTFIX_VERSION=${{ matrix.version }}
+            POSTFIX_SHA256=${{ matrix.sha256 }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=${{ matrix.key }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.tags.outputs.unique }},push=true,oci-mediatypes=true
+      - name: Resolve pushed digest
+        id: digest
+        env:
+          DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
+          ACTION_DIGEST: ${{ steps.push.outputs.digest }}
+          ACTION_METADATA: ${{ steps.push.outputs.metadata }}
+        run: |
+          set -eu
+          if [ "$DRY_RUN" = "true" ]; then
+            echo 'digest=' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          digest=$ACTION_DIGEST
+          if [ -z "$digest" ] && [ -n "$ACTION_METADATA" ]; then
+            digest=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("containerimage.digest") or "")' "$ACTION_METADATA")
+          fi
+          case "$digest" in
+            sha256:*) ;;
+            *) echo "no valid pushed digest for ${{ matrix.key }}: '$digest'" >&2; exit 1 ;;
+          esac
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Write digest artifact
+        env:
+          VERSION: ${{ matrix.version }}
+          BRANCH: ${{ matrix.branch }}
+          FLAVOR: ${{ matrix.flavor }}
+          KEY: ${{ matrix.key }}
+          RUN_NUMBER: ${{ matrix.run_number }}
+          RUN_ATTEMPT: ${{ matrix.run_attempt }}
+          LATEST: ${{ matrix.latest }}
+          DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+        run: |
+          python3 .github/scripts/promote-tags.py emit \
+            --version "$VERSION" \
+            --flavor "$FLAVOR" \
+            --branch "$BRANCH" \
+            --run-number "$RUN_NUMBER" \
+            --run-attempt "$RUN_ATTEMPT" \
+            --latest "$LATEST" \
+            --repository "$REGISTRY/$IMAGE_NAME" \
+            --digest "$DIGEST" \
+            --output "$RUNNER_TEMP/digest.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["digest"] or sys.argv[2]=="true"; print(d["key"], d["unique"], d["digest"] or "<fake>")' \
+            "$RUNNER_TEMP/digest.json" "$DRY_RUN"
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: digest-${{ matrix.key }}
+          path: ${{ runner.temp }}/digest.json
+          if-no-files-found: error
+
+  attest:
+    name: Attest ${{ matrix.key }}
+    needs: [prepare, build]
+    if: ${{ needs.prepare.outputs.dry_run != 'true' }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download digest artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: digest-${{ matrix.key }}
+          path: ${{ runner.temp }}/digest
+      - name: Read pushed digest
+        id: subject
+        run: |
+          digest=$(jq -er '.digest' "$RUNNER_TEMP/digest/digest.json")
+          case "$digest" in
+            sha256:*) echo "digest=$digest" >> "$GITHUB_OUTPUT" ;;
+            *) echo "attestation subject has invalid digest: $digest" >&2; exit 1 ;;
+          esac
+      # Buildx already embeds SLSA provenance (mode=max) and an SBOM in the
+      # pushed OCI image. This adds a Sigstore-backed GitHub attestation bound
+      # to the same immutable digest. subject-name intentionally has no tag.
+      - name: Attest pushed digest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.subject.outputs.digest }}
+          push-to-registry: true
+
+  promote:
+    name: Promote mutable aliases
+    needs: [prepare, build, attest]
+    if: >-
+      ${{
+        always() &&
+        needs.prepare.result == 'success' &&
+        needs.build.result == 'success' &&
+        (needs.attest.result == 'success' || needs.attest.result == 'skipped')
+      }}
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Log in to GHCR
+        if: ${{ needs.prepare.outputs.dry_run != 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Download expected matrix
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: publish-matrix
+          path: ${{ runner.temp }}/expected
+      - name: Download digest artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: digest-*
+          path: ${{ runner.temp }}/digests
+      - name: Promote aliases from tested digests
+        env:
+          DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
+        run: |
+          set -eu
+          set -- \
+            --digests-dir "$RUNNER_TEMP/digests" \
+            --expected-matrix "$RUNNER_TEMP/expected/matrix.json" \
+            --repository "$REGISTRY/$IMAGE_NAME"
+          if [ "$DRY_RUN" = "true" ]; then
+            set -- "$@" --dry-run --fake-digests
+          fi
+          python3 .github/scripts/promote-tags.py promote "$@"
