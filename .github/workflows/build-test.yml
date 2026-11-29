@@ -1,0 +1,108 @@
+name: Build and test (reusable)
+
+# Reusable build/test matrix. The matrix is derived at run time from
+# `python3 scripts/manifest.py list-supported`, so a 3.11-only manifest yields
+# one job and adding 3.8-3.11 expands it without editing this file.
+#
+# No credentials are used here: the image is built locally with the same build
+# args as `make build` and never pushed to a registry.
+
+on:
+  workflow_call:
+    inputs:
+      flavor:
+        description: Image flavor to build
+        required: false
+        type: string
+        default: standard
+      image-prefix:
+        description: Prefix for the locally tagged test image
+        required: false
+        type: string
+        default: postfix-ci
+    outputs:
+      versions:
+        description: JSON array of the Postfix versions that were built
+        value: ${{ jobs.prepare.outputs.versions }}
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Derive Postfix matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      versions: ${{ steps.matrix.outputs.versions }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+      - name: Generate matrix
+        id: matrix
+        env:
+          FLAVOR: ${{ inputs.flavor }}
+          IMAGE_PREFIX: ${{ inputs.image-prefix }}
+        run: |
+          python3 .github/scripts/matrix.py \
+            --flavor "$FLAVOR" \
+            --image-prefix "$IMAGE_PREFIX" > "$RUNNER_TEMP/matrix.json"
+          echo "matrix=$(jq -c . "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
+          echo "versions=$(jq -c '[.include[].version]' "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
+          jq . "$RUNNER_TEMP/matrix.json"
+
+  build:
+    name: Postfix ${{ matrix.version }} (${{ matrix.branch }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+      - name: Validate manifest
+        run: python3 scripts/manifest.py check
+      - name: Build image for this matrix version
+        env:
+          VERSION: ${{ matrix.version }}
+          SHA256: ${{ matrix.sha256 }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          # Keep the Makefile's pinned base image as the single source of truth.
+          base_image=$(sed -n 's/^BASE_IMAGE ?= //p' Makefile)
+          [ -n "$base_image" ] || { echo 'no BASE_IMAGE in Makefile' >&2; exit 1; }
+          DOCKER_BUILDKIT=1 docker build \
+            --build-arg BASE_IMAGE="$base_image" \
+            --build-arg POSTFIX_VERSION="$VERSION" \
+            --build-arg POSTFIX_SHA256="$SHA256" \
+            --tag "$IMAGE" \
+            .
+      - name: Check reported version
+        if: matrix.e2e != 'true'
+        env:
+          VERSION: ${{ matrix.version }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          reported=$(docker run --rm "$IMAGE" postconf mail_version | awk '{print $NF}')
+          echo "reported postfix version: $reported (expected $VERSION)"
+          [ "$reported" = "$VERSION" ]
+      - name: End-to-end test
+        # tests/e2e.sh asserts `manifest.py latest-version`; only the latest
+        # matrix entry can satisfy that assertion today.
+        if: matrix.e2e == 'true'
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: tests/e2e.sh "$IMAGE"
