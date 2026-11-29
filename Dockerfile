@@ -21,6 +21,18 @@ RUN apt-get update \
         pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
+# Older supported Postfix branches (3.8-3.10) only recognize Linux kernels up
+# to 6.x in makedefs, while the build host runs a 7.x kernel. Present a
+# supported release string to that configuration script only. The verified
+# source is not modified, and LINUX6 selects the same platform macros that
+# 3.11 uses for LINUX7. This shim exists only in the build stage.
+RUN mkdir -p /usr/local/uname-shim \
+    && printf '%s\n' '#!/bin/sh' \
+        'if [ "$1" = "-r" ]; then echo 6.1.0; else exec /usr/bin/uname "$@"; fi' \
+        > /usr/local/uname-shim/uname \
+    && chmod 0755 /usr/local/uname-shim/uname
+ENV PATH="/usr/local/uname-shim:${PATH}"
+
 COPY keys/wietse.gpg /tmp/wietse.gpg
 COPY scripts/fetch-postfix.sh /usr/local/bin/fetch-postfix
 RUN chmod 0755 /usr/local/bin/fetch-postfix \
@@ -114,3 +126,33 @@ LABEL org.opencontainers.image.title="Postfix container image" \
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint"]
 CMD []
+
+# Development variant: the standard runtime plus a small set of support tools.
+# No compilers, no source trees, no package manager cache.
+FROM runtime AS dev
+
+ARG POSTFIX_VERSION
+
+ENV DEBIAN_FRONTEND=noninteractive
+# Debian 13 renamed the dnsutils package to bind9-dnsutils (dig/nslookup).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        curl \
+        bind9-dnsutils \
+        iputils-ping \
+        less \
+        netcat-openbsd \
+        procps \
+        strace \
+        tcpdump \
+        vim-tiny \
+    && rm -rf /var/lib/apt/lists/*
+
+LABEL org.opencontainers.image.title="Postfix container image (dev)" \
+      org.opencontainers.image.description="Containerized Postfix built from verified upstream source, with basic support tools" \
+      org.opencontainers.image.source="https://github.com/JensErat/docker-postfix" \
+      org.opencontainers.image.licenses="EPL-2.0 OR IPL-1.0" \
+      org.opencontainers.image.version="${POSTFIX_VERSION}"
+
+# Keep an untagged `docker build .` on the standard (dev-tool-free) image.
+FROM runtime AS standard

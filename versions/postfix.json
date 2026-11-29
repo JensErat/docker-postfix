@@ -12,6 +12,24 @@
       "version": "3.11.8",
       "sha256": "244bca208c86f678ad0a72ff1f744ec8ef922ccf3310851f6c992ff44bb5b4ff",
       "supported": true
+    },
+    {
+      "branch": "3.10",
+      "version": "3.10.15",
+      "sha256": "9555c4532c923eef73346a275f1c0ee42862ec8b31d8bea281a8c0ca26f2c5c8",
+      "supported": true
+    },
+    {
+      "branch": "3.9",
+      "version": "3.9.16",
+      "sha256": "0b2f5921c21aa2dc781a2431bc58726b8165dc5d1c7051444b44136e45cbb66f",
+      "supported": true
+    },
+    {
+      "branch": "3.8",
+      "version": "3.8.22",
+      "sha256": "139a6fad08fd2c9f63b7b9098aed21d5cc23cdf37adc2b29bf2ba33f6b1d3a50",
+      "supported": true
     }
   ]
 }

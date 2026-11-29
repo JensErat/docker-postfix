@@ -9,18 +9,38 @@ The image is designed as a small SMTP relay: it starts Postfix in the foreground
 | Branch | Version |
 |---|---|
 | 3.11 | 3.11.8 |
+| 3.10 | 3.10.15 |
+| 3.9 | 3.9.16 |
+| 3.8 | 3.8.22 |
 
-The version matrix is maintained in `versions/postfix.json`. Upstream out-of-support branches are not published. `linux/arm64` is a follow-up target; the initial image targets `linux/amd64`.
+The version matrix is maintained in `versions/postfix.json`. Every tarball is downloaded from the upstream mirror over HTTPS, checked against its `.gpg2` signature using the pinned `keys/wietse.gpg`, and accepted only when its SHA-256 matches the recorded value; verification is fail-closed. Upstream out-of-support branches (3.7 and older) are not published. `linux/arm64` is a follow-up target; the initial image targets `linux/amd64`.
 
 ## Build and test
 
 ```sh
-make check
-make build
-make test
+make check       # manifest, tag, shell, and Python validation
+make build       # standard image for the newest supported release
+make e2e         # end-to-end test of that image
+make test        # check + build + e2e
+
+make build-all   # every supported release, in both standard and dev flavors
+make e2e-all     # end-to-end test of every standard matrix image
 ```
 
-`make test` builds the image and runs the isolated end-to-end test, which verifies the Postfix version, SMTP delivery to a local sink, relay rejection, stdout logging, graceful shutdown, and queue-volume reuse.
+The matrix targets are derived from `versions/postfix.json`; each release is built with its own recorded checksum. `RUN_NUMBER` and `RUN_ATTEMPT` (both default to `1`) feed `scripts/tags.py` for local matrix tags. The build stage presents a Linux 6.x release string to Postfix's `makedefs` so the older supported branches configure correctly on newer hosts; the verified source is unchanged and the shim is not present in either runtime image.
+
+`make test`/`make e2e-all` run the isolated end-to-end test, which verifies the Postfix version, SMTP delivery to a local sink, relay rejection, stdout logging, graceful shutdown, and queue-volume reuse.
+
+## Image flavors
+
+Both flavors are built from the same verified upstream source; only the runtime tooling differs.
+
+| Dockerfile target | Flavor | Contents |
+|---|---|---|
+| `runtime` | standard | Postfix and its runtime libraries only |
+| `dev` | dev | Standard runtime plus basic support tools |
+
+The standard image is the default `docker build .` target (the final `standard` stage) and is what `make build` produces via `--target runtime`. The dev image is built with `--target dev` and adds `vim-tiny`, `curl`, `dnsutils`, `iputils-ping`, `netcat-openbsd`, `procps`, `strace`, `tcpdump`, and `less`. On Debian 13 the `dnsutils` tools (`dig`, `nslookup`) ship as the `bind9-dnsutils` package. Dev images contain no compilers, no source trees, and no apt package cache. Keep dev-only tools out of production deployments.
 
 ## Tags
 
