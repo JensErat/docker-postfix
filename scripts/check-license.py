@@ -52,8 +52,8 @@ NOTICE_MARKERS = (
 )
 
 FROM_RE = re.compile(r"^\s*FROM\s+\S+(?:\s+AS\s+(\S+))?\s*$", re.IGNORECASE)
-HEREDOC_START_RE = re.compile(
-    r"^\s*(?:RUN|COPY)\s+.*<<-?\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE
+HEREDOC_RE = re.compile(
+    r"(<<-?)\s*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_]*))"
 )
 
 
@@ -88,19 +88,29 @@ def logical_instructions(dockerfile: str) -> list[str]:
     """Join continued instructions, drop comments, and skip heredoc bodies."""
     instructions: list[str] = []
     parts: list[str] = []
-    heredoc_end: str | None = None
+    heredocs: list[tuple[str, bool]] = []
     for raw in dockerfile.splitlines():
-        line = raw.strip()
-        if heredoc_end is not None:
-            if line == heredoc_end:
-                heredoc_end = None
+        if heredocs:
+            remaining: list[tuple[str, bool]] = []
+            for delimiter, chomped in heredocs:
+                candidate = raw.lstrip("\t") if chomped else raw
+                if candidate != delimiter:
+                    remaining.append((delimiter, chomped))
+            heredocs = remaining
             continue
+
+        line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        heredoc = HEREDOC_START_RE.match(line)
-        if heredoc:
-            heredoc_end = heredoc.group(1)
-            continue
+        if re.match(r"^(?:RUN|COPY)\b", line, re.IGNORECASE):
+            found: list[tuple[str, bool]] = []
+            for match in HEREDOC_RE.finditer(line):
+                delimiter = match.group(2) or match.group(3) or match.group(4)
+                found.append((delimiter, match.group(1) == "<<-"))
+            if found:
+                heredocs = found
+                continue
+
         continued = line.endswith("\\")
         parts.append(line[:-1].strip() if continued else line)
         if not continued:
@@ -111,50 +121,64 @@ def logical_instructions(dockerfile: str) -> list[str]:
     return instructions
 
 
-def label_pairs(instruction: str) -> list[tuple[str, str]]:
-    """Tokenize LABEL key=value pairs, recognizing quoted values only."""
-    rest = instruction[5:].strip()  # strip the leading LABEL keyword
-    pairs: list[tuple[str, str]] = []
+def docker_words(text: str) -> list[str]:
+    """Split a Dockerfile argument list into shell-like words."""
+    words: list[str] = []
+    current: list[str] = []
+    quote: str | None = None
+    started = False
     index = 0
-    while index < len(rest):
-        while index < len(rest) and rest[index].isspace():
+    while index < len(text):
+        char = text[index]
+        if quote is not None:
+            if char == "\\" and index + 1 < len(text):
+                current.append(text[index + 1])
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+                index += 1
+                continue
+            current.append(char)
             index += 1
-        if index >= len(rest):
-            break
-        key_start = index
-        while index < len(rest) and rest[index] not in "= \t":
+            continue
+        if char in "\"'":
+            quote = char
+            started = True
             index += 1
-        key = rest[key_start:index]
-        while index < len(rest) and rest[index].isspace():
+            continue
+        if char == "\\" and index + 1 < len(text):
+            current.append(text[index + 1])
+            started = True
+            index += 2
+            continue
+        if char.isspace():
+            if started:
+                words.append("".join(current))
+                current = []
+                started = False
             index += 1
-        if index >= len(rest) or rest[index] != "=":
-            break
+            continue
+        current.append(char)
+        started = True
         index += 1
-        while index < len(rest) and rest[index].isspace():
-            index += 1
-        if index >= len(rest):
-            break
+    if quote is not None:
+        raise ValueError("unterminated quote in Dockerfile instruction")
+    if started:
+        words.append("".join(current))
+    return words
 
-        quote = rest[index] if rest[index] in "\"'" else None
-        if quote:
-            index += 1
-            value_start = index
-            while index < len(rest):
-                if rest[index] == "\\" and index + 1 < len(rest):
-                    index += 2
-                    continue
-                if rest[index] == quote:
-                    break
-                index += 1
-            value = rest[value_start:index]
-            if index < len(rest):
-                index += 1
-        else:
-            value_start = index
-            while index < len(rest) and not rest[index].isspace():
-                index += 1
-            value = rest[value_start:index]
-        pairs.append((key, value.strip()))
+
+def label_pairs(instruction: str) -> list[tuple[str, str]]:
+    """Tokenize Docker-style LABEL words, then split each on the first '='."""
+    pairs: list[tuple[str, str]] = []
+    for word in docker_words(instruction[5:]):
+        if "=" not in word:
+            continue
+        key, value = word.split("=", 1)
+        if not key:
+            continue
+        pairs.append((key, value))
     return pairs
 
 
@@ -302,6 +326,73 @@ def self_test() -> None:
         (root / DOCKERFILE).write_text(heredoc_fake, encoding="utf-8")
         problems = verify(root)
         assert any("runtime stage" in problem for problem in problems), problems
+
+        fixtures(root)
+        adjacent = (
+            "FROM debian:13-slim AS runtime\n"
+            f'LABEL description="x"{OCI_LICENSE_KEY}="{EXPECTED_LABEL}"\n'
+            "FROM runtime AS dev\n"
+        )
+        (root / DOCKERFILE).write_text(adjacent, encoding="utf-8")
+        problems = verify(root)
+        assert any("runtime stage" in problem for problem in problems), problems
+
+        fixtures(root)
+        spaced_equals = (
+            "FROM debian:13-slim AS runtime\n"
+            f'LABEL {OCI_LICENSE_KEY} = "{EXPECTED_LABEL}"\n'
+            "FROM runtime AS dev\n"
+        )
+        (root / DOCKERFILE).write_text(spaced_equals, encoding="utf-8")
+        problems = verify(root)
+        assert any("runtime stage" in problem for problem in problems), problems
+
+        fixtures(root)
+        quoted_key = (
+            "FROM debian:13-slim AS runtime\n"
+            f'LABEL "{OCI_LICENSE_KEY}"="{EXPECTED_LABEL}"\n'
+            "FROM runtime AS dev\n"
+            f'LABEL {OCI_LICENSE_KEY}="{EXPECTED_LABEL}"\n'
+        )
+        (root / DOCKERFILE).write_text(quoted_key, encoding="utf-8")
+        assert verify(root) == [], verify(root)
+
+        fixtures(root)
+        quoted_heredoc = (
+            "FROM debian:13-slim AS runtime\n"
+            "RUN <<'EOF'\n"
+            f'LABEL {OCI_LICENSE_KEY}="{EXPECTED_LABEL}"\n'
+            "EOF\n"
+            "FROM runtime AS dev\n"
+        )
+        (root / DOCKERFILE).write_text(quoted_heredoc, encoding="utf-8")
+        problems = verify(root)
+        assert any("runtime stage" in problem for problem in problems), problems
+
+        fixtures(root)
+        indented_terminator = (
+            "FROM debian:13-slim AS runtime\n"
+            "RUN <<EOF\n"
+            f'LABEL {OCI_LICENSE_KEY}="{EXPECTED_LABEL}"\n'
+            "  EOF\n"
+            "FROM runtime AS dev\n"
+        )
+        (root / DOCKERFILE).write_text(indented_terminator, encoding="utf-8")
+        problems = verify(root)
+        assert any("runtime stage" in problem for problem in problems), problems
+
+        fixtures(root)
+        chomped_terminator = (
+            "FROM debian:13-slim AS runtime\n"
+            "RUN <<-EOF\n"
+            "echo hello\n"
+            "\tEOF\n"
+            f'LABEL {OCI_LICENSE_KEY}="{EXPECTED_LABEL}"\n'
+            "FROM runtime AS dev\n"
+            f'LABEL {OCI_LICENSE_KEY}="{EXPECTED_LABEL}"\n'
+        )
+        (root / DOCKERFILE).write_text(chomped_terminator, encoding="utf-8")
+        assert verify(root) == [], verify(root)
 
 
 def main() -> int:

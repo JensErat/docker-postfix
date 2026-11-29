@@ -96,9 +96,10 @@ def parse_index(html: str) -> dict[str, set[str]]:
                 f"parser drift: no postfix-*.tar.gz links in upstream '{section}' section"
             )
 
-    if "stable" not in parser.headings["stable"].lower():
+    stable_title = " ".join(parser.headings["stable"].lower().split())
+    if not re.fullmatch(r"postfix \d+\.\d+ stable release", stable_title, re.ASCII):
         raise AuditError(
-            f"parser drift: unexpected '{SECTIONS[0]}' heading: {parser.headings['stable']!r}"
+            f"support-semantic drift: unexpected '{SECTIONS[0]}' heading: {parser.headings['stable']!r}"
         )
     past_title = parser.headings["past"].lower()
     normalized = " ".join(past_title.split())
@@ -242,6 +243,20 @@ def self_test() -> int:
             pass
         else:
             raise AssertionError(f"rewritten support heading was accepted: {variant!r}")
+
+    stable_heading = "Postfix 3.11 stable release"
+    for variant in (
+        "No longer supported stable releases",
+        "Unstable releases",
+        "Postfix 3.11 not stable",
+    ):
+        drifted = good.replace(stable_heading, variant)
+        try:
+            parse_index(drifted)
+        except AuditError:
+            pass
+        else:
+            raise AssertionError(f"invalid stable heading was accepted: {variant!r}")
 
     empty = '<h2><a name="stable">Stable</a></h2><h2><a name="past">Supported</a></h2>'
     try:
