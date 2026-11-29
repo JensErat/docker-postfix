@@ -52,9 +52,6 @@ NOTICE_MARKERS = (
 )
 
 FROM_RE = re.compile(r"^\s*FROM\s+\S+(?:\s+AS\s+(\S+))?\s*$", re.IGNORECASE)
-HEREDOC_RE = re.compile(
-    r"(<<-?)\s*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_]*))"
-)
 
 
 def flatten(text: str) -> str:
@@ -84,6 +81,63 @@ def manifest_source_url(root: Path, problems: list[str]) -> str | None:
         return None
 
 
+def find_heredocs(line: str) -> list[tuple[str, bool]]:
+    """Find only unquoted heredoc operators and their delimiters."""
+    found: list[tuple[str, bool]] = []
+    index = 0
+    quote: str | None = None
+    while index < len(line):
+        char = line[index]
+        if quote is not None:
+            if quote == "'":
+                if char == quote:
+                    quote = None
+                index += 1
+                continue
+            if char == "\\" and index + 1 < len(line):
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in "\"'":
+            quote = char
+            index += 1
+            continue
+        if char == "\\":
+            index += 2
+            continue
+        if line.startswith("<<", index):
+            chomped = line.startswith("<<-", index)
+            index += 3 if chomped else 2
+            while index < len(line) and line[index] in " \t":
+                index += 1
+            if index >= len(line):
+                raise ValueError("heredoc operator without delimiter")
+            delimiter_quote = line[index] if line[index] in "\"'" else None
+            if delimiter_quote:
+                index += 1
+                start = index
+                while index < len(line) and line[index] != delimiter_quote:
+                    index += 1
+                if index >= len(line):
+                    raise ValueError("unterminated quoted heredoc delimiter")
+                delimiter = line[start:index]
+                index += 1
+            else:
+                start = index
+                while index < len(line) and (line[index].isalnum() or line[index] == "_"):
+                    index += 1
+                delimiter = line[start:index]
+            if not delimiter:
+                raise ValueError("empty heredoc delimiter")
+            found.append((delimiter, chomped))
+            continue
+        index += 1
+    return found
+
+
 def logical_instructions(dockerfile: str) -> list[str]:
     """Join continued instructions, drop comments, and skip heredoc bodies."""
     instructions: list[str] = []
@@ -91,22 +145,17 @@ def logical_instructions(dockerfile: str) -> list[str]:
     heredocs: list[tuple[str, bool]] = []
     for raw in dockerfile.splitlines():
         if heredocs:
-            remaining: list[tuple[str, bool]] = []
-            for delimiter, chomped in heredocs:
-                candidate = raw.lstrip("\t") if chomped else raw
-                if candidate != delimiter:
-                    remaining.append((delimiter, chomped))
-            heredocs = remaining
+            delimiter, chomped = heredocs[0]
+            candidate = raw.lstrip("\t") if chomped else raw
+            if candidate == delimiter:
+                heredocs.pop(0)
             continue
 
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         if re.match(r"^(?:RUN|COPY)\b", line, re.IGNORECASE):
-            found: list[tuple[str, bool]] = []
-            for match in HEREDOC_RE.finditer(line):
-                delimiter = match.group(2) or match.group(3) or match.group(4)
-                found.append((delimiter, match.group(1) == "<<-"))
+            found = find_heredocs(line)
             if found:
                 heredocs = found
                 continue
@@ -116,6 +165,9 @@ def logical_instructions(dockerfile: str) -> list[str]:
         if not continued:
             instructions.append(" ".join(part for part in parts if part))
             parts = []
+    if heredocs:
+        # Unterminated heredocs fail closed: no instructions are credited.
+        return []
     if parts:
         instructions.append(" ".join(part for part in parts if part))
     return instructions
@@ -131,9 +183,23 @@ def docker_words(text: str) -> list[str]:
     while index < len(text):
         char = text[index]
         if quote is not None:
+            if quote == "'":
+                # Docker preserves backslashes inside single quotes.
+                if char == quote:
+                    quote = None
+                else:
+                    current.append(char)
+                index += 1
+                continue
             if char == "\\" and index + 1 < len(text):
-                current.append(text[index + 1])
-                index += 2
+                # Inside double quotes only "", \, $ and newline are escapes.
+                following = text[index + 1]
+                if following in ('"', "\\", "$") or following == "\n":
+                    current.append(following)
+                    index += 2
+                    continue
+                current.append(char)
+                index += 1
                 continue
             if char == quote:
                 quote = None
@@ -394,6 +460,58 @@ def self_test() -> None:
         (root / DOCKERFILE).write_text(chomped_terminator, encoding="utf-8")
         assert verify(root) == [], verify(root)
 
+        fixtures(root)
+        invalid_single_quote = (
+            "FROM debian:13-slim AS runtime\n"
+            f"LABEL {OCI_LICENSE_KEY}='EPL-2.0 \\OR IPL-1.0'\n"
+            "FROM runtime AS dev\n"
+            f'LABEL {OCI_LICENSE_KEY}="{EXPECTED_LABEL}"\n'
+        )
+        (root / DOCKERFILE).write_text(invalid_single_quote, encoding="utf-8")
+        problems = verify(root)
+        assert any("runtime stage" in problem for problem in problems), problems
+
+        fixtures(root)
+        invalid_double_quote = (
+            "FROM debian:13-slim AS runtime\n"
+            f'LABEL {OCI_LICENSE_KEY}="EPL-2.0 \\OR IPL-1.0"\n'
+            "FROM runtime AS dev\n"
+            f'LABEL {OCI_LICENSE_KEY}="{EXPECTED_LABEL}"\n'
+        )
+        (root / DOCKERFILE).write_text(invalid_double_quote, encoding="utf-8")
+        problems = verify(root)
+        assert any("runtime stage" in problem for problem in problems), problems
+
+        double_quoted_delimiter = (
+            'RUN <<"EOF"\n'
+            f'LABEL {OCI_LICENSE_KEY}="{EXPECTED_LABEL}"\n'
+            "EOF\n"
+            'LABEL description="real"\n'
+        )
+        instructions = logical_instructions(double_quoted_delimiter)
+        assert instructions == ['LABEL description="real"'], instructions
+
+        ordered_multiple = (
+            "RUN <<EOF <<EOF\n"
+            'LABEL description="body-one"\n'
+            "EOF\n"
+            'LABEL description="body-two"\n'
+            "EOF\n"
+            'LABEL description="real"\n'
+        )
+        assert logical_instructions(ordered_multiple) == ['LABEL description="real"']
+
+        assert logical_instructions("RUN <<-EOF\nbody\n\tEOF\nLABEL real=x\n") == ["LABEL real=x"]
+        assert logical_instructions("RUN <<EOF\nbody\n\tEOF\nLABEL fake=x\n") == []
+        assert logical_instructions("RUN <<EOF\nbody\n") == []
+
+        quoted_operator = (
+            'RUN echo "<<\'FROM scratch AS temp\'"\n'
+            f'LABEL {OCI_LICENSE_KEY}="{EXPECTED_LABEL}"\n'
+        )
+        instructions = logical_instructions(quoted_operator)
+        assert any(OCI_LICENSE_KEY in instruction for instruction in instructions), instructions
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -419,6 +537,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except OSError as error:
+    except (OSError, ValueError) as error:
         print(f"license error: {error}", file=sys.stderr)
         raise SystemExit(1)
