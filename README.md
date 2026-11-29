@@ -1,80 +1,270 @@
 # docker-postfix
 
-Containerized Postfix built from verified upstream source tarballs.
+Container images that build Postfix from verified upstream source tarballs.
+The runtime starts Postfix in the foreground, writes logs to stdout, and keeps
+the mail queue and Postfix-owned data on volumes.
 
-The image is designed as a small SMTP relay: it starts Postfix in the foreground, logs to stdout, and keeps its queue outside the container filesystem.
+## Current status
+
+- Supported branches are 3.8 through 3.11 for `linux/amd64`; `linux/arm64` is a
+  follow-up target.
+- Pull-request CI, the daily upstream support audit, and the supported-version
+  build matrix are active.
+- Renovate is configured but runs **dry-run only**. It validates the config and
+  reports what it would change; it never opens, updates, labels, or merges PRs.
+- GHCR publishing is **planned** in a separate change. Build jobs neither push
+  images nor promote mutable tags. Until publishing is merged, build images
+  locally and verify and pin any registry reference you deploy yourself.
 
 ## Supported releases
 
 | Branch | Version |
-|---|---|
+| --- | --- |
 | 3.11 | 3.11.8 |
 | 3.10 | 3.10.15 |
 | 3.9 | 3.9.16 |
 | 3.8 | 3.8.22 |
 
-The version matrix is maintained in `versions/postfix.json`. Every tarball is downloaded from the upstream mirror over HTTPS, checked against its `.gpg2` signature using the pinned `keys/wietse.gpg`, and accepted only when its SHA-256 matches the recorded value; verification is fail-closed. Upstream out-of-support branches (3.7 and older) are not published. `linux/arm64` is a follow-up target; the initial image targets `linux/amd64`.
+[`versions/postfix.json`](versions/postfix.json) is the source of truth. Each
+entry records an exact upstream tarball SHA-256. `scripts/fetch-postfix.sh`
+downloads over HTTPS, checks the checksum, and verifies the detached GPG
+signature against the pinned key in `keys/wietse.gpg` and the pinned
+fingerprint in the manifest; verification is fail-closed. Out-of-support
+branches (3.7 and older) are not built or published by this project.
 
-## Build and test
+## Image flavors and tags
+
+Both flavors are built from the same verified source; only runtime tooling
+differs.
+
+| Dockerfile target | Flavor | Contents |
+| --- | --- | --- |
+| `runtime` | standard | Postfix and its runtime libraries only |
+| `dev` | dev | Standard runtime plus basic support tools |
+| `standard` | standard | Alias of `runtime`; the default `docker build .` target |
+
+`make build` builds the standard image from `--target runtime`. The dev image is
+built with `--target dev` and adds `vim-tiny`, `curl`, `bind9-dnsutils`
+(`dig`/`nslookup` on Debian 13), `iputils-ping`, `netcat-openbsd`, `procps`,
+`strace`, `tcpdump`, and `less`. It contains no compilers, source trees, or apt
+cache. Use it for troubleshooting, not production.
+
+Tags come from `scripts/tags.py` and stay SemVer-compatible:
+
+```sh
+python3 scripts/tags.py --version 3.11.8 --flavor standard --branch 3.11 --run-number 42 --run-attempt 1
+# ["3.11.8-42.1", "3.11.8", "3.11", "3"]
+
+python3 scripts/tags.py --version 3.11.8 --flavor dev --branch 3.11 --run-number 42 --run-attempt 1
+# ["3.11.8-dev.42.1", "3.11.8-dev"]
+```
+
+`<version>-<run>.<attempt>` and `<version>-dev.<run>.<attempt>` are immutable
+build tags. The standard flavor also yields the mutable aliases `<version>`,
+`<branch>`, and `<major>`, plus `latest` when `--latest` is passed. Local
+`make build` does not create those aliases: it uses `IMAGE`, which defaults to
+`jenserat/postfix:<version>-bootstrap`. Publishing owns alias promotion and is
+planned, not active. There is no generic `dev` or branch-level `3.11-dev` tag.
+
+## Quickstart
+
+Build locally, then run the relay with the queue and data on named volumes:
+
+```sh
+make build   # creates jenserat/postfix:3.11.8-bootstrap by default
+
+docker run --rm --name postfix \
+  -p 127.0.0.1:2525:25 \
+  -v postfix-queue:/var/spool/postfix \
+  -v postfix-data:/var/lib/postfix \
+  jenserat/postfix:3.11.8-bootstrap
+```
+
+Swap the image name for whatever you built with `make build IMAGE=...`, or for
+a digest-pinned reference once publishing is available. Send mail through
+`127.0.0.1:2525`; the defaults accept relay submissions only from loopback
+clients.
+
+A Compose service with the tested hardening options and a healthcheck:
+
+```yaml
+services:
+  postfix:
+    image: jenserat/postfix:3.11.8-bootstrap # replace with a digest pin in production
+    ports:
+      - "127.0.0.1:2525:25"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - NET_BIND_SERVICE
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - postfix-queue:/var/spool/postfix
+      - postfix-data:/var/lib/postfix
+      - ./main.cf:/etc/postfix/main.cf:ro
+      # Optional: certificate material for the main.cf TLS settings.
+      # - ./tls:/etc/postfix/tls:ro
+    healthcheck:
+      test: ["CMD", "postfix", "status"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    stop_grace_period: 15s
+
+volumes:
+  postfix-queue:
+  postfix-data:
+```
+
+The image does not declare a `HEALTHCHECK`; the example adds one at deploy time.
+The entrypoint executes its arguments, so the `postfix status` health probe runs
+without a shell. See [Hardening](docs/hardening.md) before enabling
+`no-new-privileges:true` on a different image layout.
+
+## Configuration, TLS, and relay policy
+
+Mount your own `main.cf` at `/etc/postfix/main.cf` to change relay destinations,
+add a `relayhost`, or configure TLS. The shipped [`config/main.cf`](config/main.cf)
+sets `maillog_file = /dev/stdout`, restricts `mynetworks` to loopback, applies
+`permit_mynetworks, reject_unauth_destination`, uses LMDB, and sets
+`smtpd_tls_security_level = may` and `smtp_tls_security_level = may`. Docker
+bridge networks are deliberately not trusted relay clients.
+
+TLS notes:
+
+- Opportunistic STARTTLS is advertised, but no server certificate is configured
+  by default. Set `smtpd_tls_cert_file` and `smtpd_tls_key_file` in your mounted
+  `main.cf`; use `smtpd_tls_security_level = encrypt` if plaintext must be
+  refused.
+- Submission ports are commented out in [`config/master.cf`](config/master.cf).
+  To enable authenticated submission, mount a customized `master.cf` with the
+  `submission` and/or `submissions` service uncommented and add SASL settings to
+  your `main.cf`. No SASL backend or credentials are configured by default.
+- Keep private keys readable by the `postfix` group (for example
+  `root:postfix`, mode `0640`) and mount the directory read-only.
+- [`tests/README.md`](tests/README.md) documents how `tests/e2e-tls.sh` generates
+  a temporary certificate and exercises STARTTLS and mandatory encryption.
+
+Validate a mounted configuration with `docker exec postfix postfix check` and
+reload it with `docker exec postfix postfix reload`.
+
+## Volumes, ports, logging, and lifecycle
+
+- `/var/spool/postfix` holds the queue; `/var/lib/postfix` holds Postfix-owned
+  data. Both are declared as volumes in the [`Dockerfile`](Dockerfile). Named
+  volumes inherit ownership from the image. For bind mounts, chown the host
+  directories first, using the same helper the E2E test uses:
+
+  ```sh
+  docker run --rm \
+    -v "$PWD/queue:/var/spool/postfix" \
+    -v "$PWD/data:/var/lib/postfix" \
+    jenserat/postfix:3.11.8-bootstrap \
+    chown -R postfix:postfix /var/spool/postfix /var/lib/postfix
+  ```
+
+- Only port 25 is exposed by default. Publish it on loopback unless relay
+  policy, TLS, and DNS are configured deliberately. Ports 587/465 require an
+  explicitly mounted `master.cf`.
+- Logs go to stdout through `maillog_file = /dev/stdout`; use `docker logs` and
+  do not expect a log file inside the container.
+- The entrypoint traps `TERM` and `INT` and calls `postfix stop`. Use
+  `docker stop --time 10` (or Compose `stop_grace_period`); the E2E test asserts
+  a handled shutdown rather than a SIGKILL and checks the
+  `stopping the Postfix mail system` log line. Reusing the same queue/data
+  volumes after a restart preserves mail.
+
+## Local build and test
+
+Requirements: Docker with BuildKit, `make`, Python 3, and `sh`. Scanner tools
+(`syft`, `trivy`, `grype`) are optional; scanning skips cleanly when absent.
 
 ```sh
 make check       # manifest, tag, shell, and Python validation
 make build       # standard image for the newest supported release
-make e2e         # end-to-end test of that image
-make test        # check + build + e2e
+make e2e         # SMTP end-to-end test of $(IMAGE)
+make e2e-tls     # STARTTLS and mandatory-encryption tests
+make scan        # SBOM and vulnerability scan (CRITICAL findings fail)
+make test        # check + build + e2e + e2e-tls + scan
 
-make build-all   # every supported release, in both standard and dev flavors
-make e2e-all     # end-to-end test of every standard matrix image
+make build-all   # every supported release in standard and dev flavors
+make e2e-all     # E2E test of each standard matrix image
 ```
 
-The matrix targets are derived from `versions/postfix.json`; each release is built with its own recorded checksum. `RUN_NUMBER` and `RUN_ATTEMPT` (both default to `1`) feed `scripts/tags.py` for local matrix tags. The build stage presents a Linux 6.x release string to Postfix's `makedefs` so the older supported branches configure correctly on newer hosts; the verified source is unchanged and the shim is not present in either runtime image.
+`RUN_NUMBER` and `RUN_ATTEMPT` (both default to `1`) feed the tag generator for
+matrix builds; `IMAGE`, `IMAGE_PREFIX`, and `BASE_IMAGE` are overridable in the
+[`Makefile`](Makefile). The E2E scripts accept an image reference directly, for
+example `tests/e2e.sh jenserat/postfix:3.11.8-bootstrap`; optional ports and
+dev-image inputs are listed in [`tests/README.md`](tests/README.md). Tests use
+throwaway containers and volumes, never `--privileged`, host mounts, or the
+Docker socket.
 
-`make test`/`make e2e-all` run the isolated end-to-end test, which verifies the Postfix version, SMTP delivery to a local sink, relay rejection, stdout logging, graceful shutdown, and queue-volume reuse.
+The older branches need a build-time `uname -r` shim because their `makedefs`
+recognizes Linux 6.x only. It exists solely in the build stage; the verified
+source is unchanged and no shim ships in either runtime image.
 
-## Image flavors
+## Automation and release status
 
-Both flavors are built from the same verified upstream source; only the runtime tooling differs.
+- **PR CI** runs a Conventional Commit title check, static checks (`make check`,
+  actionlint, shellcheck, hadolint), `make test`, and the manifest-derived build
+  matrix. It uses no secrets, so fork PRs run the full suite. A single
+  `ci-success` job aggregates results for the required check.
+- **Upstream audit** runs daily, read-only, and alerts when a supported branch
+  disappears from upstream's stable/supported sections. It never edits the
+  manifest.
+- **Renovate** is configured for patch/digest updates, pinned base images and
+  GitHub Actions, and Postfix version bumps. A custom manager changes only the
+  `version` field; `postUpgradeTasks` verifies the new tarball's GPG signature
+  and computes the SHA-256 before writing it. Adding a new branch is blocked by
+  an explicit fail-closed rule. The scheduled workflow always passes
+  `--dry-run=full`: no PRs are created or automerged today. Enabling live
+  Renovate and its dormant automerge rules is a separate decision requiring
+  branch protection with `ci-success` required.
+- **Publishing to GHCR** is planned in a parallel change. Build jobs do not push
+  or promote tags; publishing will own alias promotion. Do not assume a registry
+  alias exists or is current until that change lands.
 
-| Dockerfile target | Flavor | Contents |
-|---|---|---|
-| `runtime` | standard | Postfix and its runtime libraries only |
-| `dev` | dev | Standard runtime plus basic support tools |
+## Digest pinning and rollback
 
-The standard image is the default `docker build .` target (the final `standard` stage) and is what `make build` produces via `--target runtime`. The dev image is built with `--target dev` and adds `vim-tiny`, `curl`, `dnsutils`, `iputils-ping`, `netcat-openbsd`, `procps`, `strace`, `tcpdump`, and `less`. On Debian 13 the `dnsutils` tools (`dig`, `nslookup`) ship as the `bind9-dnsutils` package. Dev images contain no compilers, no source trees, and no apt package cache. Keep dev-only tools out of production deployments.
+Immutable build tags identify a specific CI run; mutable aliases move. For
+production, pin by digest (`repository@sha256:...`) rather than by alias. Once a
+registry image is available, read its digest from the registry (for example
+with `docker buildx imagetools inspect <reference>`), record it alongside the
+Postfix version, and deploy that exact reference. Treat the SBOM and scan
+artifacts from `scripts/scan.sh` as part of the release record.
 
-## Tags
-
-Build tags include the GitHub Actions run number and attempt:
-
-```text
-3.11.8-42.1          standard image
-3.11.8-dev.42.1      dev image
-```
-
-Both are valid SemVer prereleases. The dev flavor has no non-SemVer aliases such as `dev` or `3.11-dev`.
-
-Publishing adds mutable aliases for convenience. Pin production deployments by digest.
-
-## Runtime
-
-```sh
-docker run --rm \
-  -p 127.0.0.1:2525:25 \
-  -v postfix-queue:/var/spool/postfix \
-  -v postfix-data:/var/lib/postfix \
-  jenserat/postfix:3.11.8
-```
-
-Mount a `main.cf` over `/etc/postfix/main.cf` to configure relay destinations, TLS certificates, or authenticated submission. The shipped defaults restrict relaying to loopback clients.
-
-Queue and Postfix-owned data live under `/var/spool/postfix` and `/var/lib/postfix`. Logs are written to stdout through `maillog_file = /dev/stdout`.
+To roll back, redeploy a previously recorded digest or immutable build tag. Do
+not invent a checksum: [`versions/postfix.json`](versions/postfix.json) records
+the verified SHA-256 for every supported release. `make build-all` rebuilds any
+supported version with its own recorded checksum.
 
 ## Security
 
-The image preserves upstream's privilege model: the master process starts as root and Postfix workers drop privileges. Do not override the container user. Use a read-only root filesystem, writable queue/data volumes, and a minimal capability set where your runtime supports them.
-
-See `SECURITY.md` for reporting instructions and `AGENTS.md` for contributor constraints.
+The master process starts as root and workers drop privileges; do not override
+the container user. Use a read-only root filesystem, writable queue/data
+volumes, the minimal tested capability set, and no-new-privileges only with the
+caveat below. Relay is limited to loopback clients by default. See
+[SECURITY.md](SECURITY.md) for reporting and [Hardening](docs/hardening.md) for
+the tested runtime configuration. Do not use `--privileged`, host mounts, or the
+Docker socket.
 
 ## License
 
-Postfix is distributed under the Eclipse Public License 2.0 or the IBM Public License 1.0, at the recipient's choice. The combined upstream license text is in `LICENSE`. Repository and image original contributions are offered under the same dual license. Source availability information is in `NOTICE`.
+Postfix is distributed under the Eclipse Public License 2.0 **or** the IBM
+Public License 1.0, at the recipient's choice. The combined upstream license
+text is in [`LICENSE`](LICENSE) and is copied into the image at
+`/usr/share/doc/postfix/LICENSE`; image metadata declares
+`org.opencontainers.image.licenses="EPL-2.0 OR IPL-1.0"`. Original
+contributions to this repository are offered under the same dual license.
+Source-availability information is in [`NOTICE`](NOTICE). Run
+`python3 scripts/check-license.py` to verify those markers; it exits non-zero
+on any missing marker and is not yet wired into `make check`.
