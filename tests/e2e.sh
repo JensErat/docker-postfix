@@ -35,6 +35,15 @@ hardened_caps="--cap-drop ALL \
 
 cleanup() {
     docker rm -f "$container" >/dev/null 2>&1 || true
+    # The invalid-config case runs a separate container/client. Track both so
+    # a failure or interruption cannot leave it running over a deleted workdir.
+    if [ -n "${bad_run_pid:-}" ]; then
+        kill "$bad_run_pid" >/dev/null 2>&1 || true
+        wait "$bad_run_pid" 2>/dev/null || true
+    fi
+    if [ -n "${bad_container:-}" ]; then
+        docker rm -f "$bad_container" >/dev/null 2>&1 || true
+    fi
     if [ -n "${sink_pid:-}" ]; then
         kill "$sink_pid" >/dev/null 2>&1 || true
         wait "$sink_pid" 2>/dev/null || true
@@ -407,6 +416,7 @@ EOF
 docker run --rm --volume "$work/bad-config:/etc/postfix" \
     "$image" chown root:root /etc/postfix/main.cf >/dev/null
 bad_container=postfix-e2e-bad-$(basename "$work")
+bad_timeout=${BAD_CONFIG_TIMEOUT:-30}
 set +e
 docker run --rm --name "$bad_container" \
     --publish "127.0.0.1:$bad_smtp_port:25" \
@@ -414,24 +424,55 @@ docker run --rm --name "$bad_container" \
     "$image" >"$work/bad-config.log" 2>&1 &
 bad_run_pid=$!
 set -e
-python3 - "$bad_smtp_port" <<'PY'
+# Watch the process and the SMTP port at the same time until the process exits
+# or a bounded deadline expires. A fixed probe window followed by an unbounded
+# wait either hangs on a container that stays up without SMTP or misses a late
+# SMTP start that happens after the probe loop has finished.
+python3 - "$bad_container" "$bad_run_pid" "$bad_smtp_port" "$bad_timeout" <<'PY'
 import socket
+import subprocess
 import sys
 import time
 
-port = int(sys.argv[1])
-for _ in range(30):
+container, pid, port, timeout = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4])
+deadline = time.monotonic() + timeout
+
+
+def client_exited():
+    # bash/sh keeps a background child as a zombie until it is waited for.
+    # Reading its state avoids a second `wait` in this process, which could not
+    # reap another process's child.
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.2) as sock:
+        with open("/proc/%d/stat" % pid, encoding="ascii") as handle:
+            state = handle.read().split(") ", 1)[1].split()[0]
+        return state in ("Z", "X")
+    except (OSError, IndexError):
+        return True
+
+
+def smtp_available():
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.3) as sock:
             # Docker's published-port proxy accepts TCP connections even when
             # no SMTP server is running, so require a real SMTP greeting.
             sock.settimeout(0.5)
-            banner = sock.recv(128)
-            if banner.startswith(b"220"):
-                raise SystemExit("SMTP became available with an invalid configuration")
+            return sock.recv(128).startswith(b"220")
     except OSError:
-        pass
+        return False
+
+
+while time.monotonic() < deadline:
+    if smtp_available():
+        raise SystemExit("SMTP became available with an invalid configuration")
+    if client_exited():
+        sys.exit(0)
     time.sleep(0.1)
+
+print("invalid-config container did not exit within %gs; captured logs:" % timeout,
+      file=sys.stderr)
+subprocess.run(["docker", "logs", container], stdout=sys.stderr,
+               stderr=sys.stderr, check=False)
+raise SystemExit("invalid-config supervision timed out")
 PY
 set +e
 wait "$bad_run_pid"
@@ -535,7 +576,11 @@ if [ -z "$dev_image" ]; then
     echo "dev-image checks skipped (no DEV_IMAGE / second argument supplied)"
 else
     dev_version=$(docker run --rm "$dev_image" postconf mail_version | awk '{print $NF}')
-    echo "dev image mail_version: $dev_version"
+    [ "$dev_version" = "$version" ] || {
+        echo "dev-image version mismatch: expected $version, got $dev_version" >&2
+        exit 1
+    }
+    echo "dev image mail_version: $dev_version (matches standard image)"
     for tool in $dev_tools; do
         docker run --rm "$dev_image" sh -c "command -v '$tool' >/dev/null 2>&1" || {
             echo "dev image is missing tool: $tool" >&2
