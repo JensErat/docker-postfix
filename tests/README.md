@@ -26,6 +26,7 @@ Optional inputs:
 | `HARD_SINK_PORT` / `HARD_SMTP_PORT` | `tests/e2e.sh` | host ports for the hardened run (defaults 2535 / 2536) |
 | `PERSIST_DEAD_SINK_PORT` / `PERSIST_SINK_PORT` / `PERSIST_SMTP_PORT` | `tests/e2e.sh` | host ports for the queued-mail persistence case (defaults 2545 / 2544 / 2543) |
 | `BAD_CONFIG_SMTP_PORT` | `tests/e2e.sh` | host port for the invalid-configuration case (default 2548) |
+| `BAD_CONFIG_TIMEOUT` | `tests/e2e.sh` | seconds allowed for the invalid-config container to exit (default 30) |
 | `TLS_SMTP_PORT` / `TLS_ENCRYPT_PORT` | `tests/e2e-tls.sh` | host ports for TLS tests (defaults 2546 / 2547) |
 | `IMAGE` | `scripts/scan.sh` | default scan target when no argument is given |
 | `SCAN_OUTPUT_DIR` | `scripts/scan.sh` | where SBOM and scan JSON are written |
@@ -53,7 +54,12 @@ read-only into the container, and never committed to this repository.
   volumes with a working sink; `postqueue -f` must deliver it and drain the
   queue;
 - invalid configuration fail-fast: a main.cf with `inet_protocols = bogus`
-  must exit non-zero with a fatal error before SMTP is reachable;
+  must exit non-zero with a fatal error before SMTP is reachable. The process
+  and SMTP port are watched concurrently until process exit or a bounded
+  `BAD_CONFIG_TIMEOUT` deadline; a late SMTP greeting fails immediately, and a
+  timeout dumps the container logs and fails rather than hanging. The
+  invalid-config container and its `docker run` client are tracked in the
+  cleanup trap;
 - hardened run (details below) repeating delivery, postdrop injection,
   relay rejection and a restart smoke check;
 - optional dev-image tool assertions.
@@ -66,9 +72,12 @@ read-only into the container, and never committed to this repository.
 - constrains `smtpd_tls_protocols` and `smtpd_tls_mandatory_protocols` to
   `>=TLSv1.2` and asserts the effective values inside the container;
 - asserts opportunistic STARTTLS is advertised on port 25, that the negotiated
-  protocol is exactly TLS 1.2 or 1.3 (never TLS 1.0/1.1), that a legacy-only
-  client cannot downgrade the handshake, and that STARTTLS is not re-offered
-  after the upgrade;
+  protocol is exactly TLS 1.2 or 1.3 (never TLS 1.0/1.1), that STARTTLS is not
+  re-offered after the upgrade, and that a legacy-only client cannot downgrade
+  the handshake. The downgrade probe lowers the client security level to
+  `SECLEVEL=0` so a genuine TLS 1.0/1.1 ClientHello is sent, and accepts the
+  result only with a protocol-version alert or a Postfix TLS rejection in the
+  server logs — a generic client-side `OSError`/`SSLError` is not sufficient;
 - starts a second `smtpd` on container port 2547 with
   `smtpd_tls_security_level=encrypt`, verifies plaintext `MAIL FROM` is
   refused with `530 5.7.0` and accepted after STARTTLS.
@@ -130,10 +139,12 @@ detected rather than silently disabled.
 ## Dev image
 
 The dev-image phase is optional and skips with a clear message when neither a
-second argument nor `DEV_IMAGE` is supplied. When supplied, it checks
-`postconf mail_version` and that each tool in `DEV_IMAGE_TOOLS` resolves via
-`command -v` inside the image. The matrix work adds the dev image; this test
-does not depend on it being present.
+second argument nor `DEV_IMAGE` is supplied. When supplied, it asserts that
+`postconf mail_version` equals the standard image's expected version from
+`versions/postfix.json` (printing the value alone is not enough) and that each
+tool in `DEV_IMAGE_TOOLS` resolves via `command -v` inside the image. A
+wrong-version dev image fails the harness. The matrix work adds the dev image;
+this test does not depend on it being present.
 
 ## Deferred follow-ups
 
