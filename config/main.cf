@@ -5,7 +5,9 @@ maillog_file = /dev/stdout
 mynetworks = 127.0.0.0/8, [::1]/128
 smtpd_relay_restrictions = permit_mynetworks, reject_unauth_destination
 
-mydestination = $myhostname, localhost.$mydomain, localhost
+# Relay-only: no local mailbox domain and no local delivery transport.
+mydestination =
+local_transport = error:5.1.1 Local mailbox delivery is not available
 inet_interfaces = all
 inet_protocols = all
 

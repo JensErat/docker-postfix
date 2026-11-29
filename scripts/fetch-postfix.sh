@@ -18,13 +18,17 @@ curl --fail --silent --show-error --location --retry 3 \
 
 printf '%s  %s\n' "$expected_sha256" "$destination" | sha256sum --check --status
 
-gpg --batch --no-default-keyring --keyring "$keyring" \
-    --verify "$destination.gpg2" "$destination" >/dev/null 2>&1
+if ! status=$(gpg --batch --no-default-keyring --keyring "$keyring" \
+    --status-fd 1 --verify "$destination.gpg2" "$destination" 2>/dev/null); then
+    echo "upstream signature verification failed" >&2
+    exit 1
+fi
 
-actual_fingerprint=$(gpg --batch --no-default-keyring --keyring "$keyring" \
-    --with-colons --fingerprint | awk -F: '$1 == "fpr" { print $10; exit }')
+# Bind the check to the signer of this signature, not merely to a key present
+# in the keyring.
+actual_fingerprint=$(printf '%s\n' "$status" | awk '$1 == "[GNUPG:]" && $2 == "VALIDSIG" { print $3; exit }')
 if [ "$actual_fingerprint" != "$expected_fingerprint" ]; then
-    echo "unexpected upstream signing key: $actual_fingerprint" >&2
+    echo "unexpected upstream signer: $actual_fingerprint" >&2
     exit 1
 fi
 

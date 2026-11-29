@@ -4,6 +4,9 @@ TAGS := python3 scripts/tags.py
 FIRST_TAG := python3 -c 'import json,sys; print(json.load(sys.stdin)[0])'
 VERSION := $(shell $(MANIFEST) latest-version)
 SHA256 := $(shell $(MANIFEST) latest-sha256)
+MIRROR := $(shell $(MANIFEST) source-base-url)
+KEY_FILE := $(shell $(MANIFEST) source-gpg-key)
+FINGERPRINT := $(shell $(MANIFEST) source-gpg-fingerprint)
 IMAGE ?= jenserat/postfix:$(VERSION)-bootstrap
 
 # Local matrix settings; CI can override these per run.
@@ -18,21 +21,39 @@ MATRIX_CMD = $(MANIFEST) list-supported | python3 -c 'import json,sys; print("\n
 
 .PHONY: all check build e2e e2e-tls scan test build-all e2e-all clean
 
+# test has explicit prerequisites; do not let `make -j` race E2E ahead of build.
+.NOTPARALLEL: test
+
 all: check build
 
 check:
-	python3 -m py_compile scripts/manifest.py scripts/tags.py scripts/check-upstream.py scripts/check-license.py tests/smtp_sink.py .github/scripts/matrix.py .github/scripts/check-pr-title.py
+	python3 -m py_compile scripts/manifest.py scripts/tags.py scripts/check-upstream.py scripts/check-license.py tests/smtp_sink.py .github/scripts/matrix.py .github/scripts/check-pr-title.py .github/scripts/publish-matrix.py .github/scripts/promote-tags.py
 	python3 scripts/manifest.py check
+	python3 scripts/manifest.py self-test
 	python3 scripts/check-license.py
 	python3 scripts/tags.py --self-test
 	python3 scripts/check-upstream.py --self-test
-	sh -n scripts/fetch-postfix.sh scripts/docker-entrypoint.sh scripts/e2e-for-version.sh scripts/scan.sh tests/e2e.sh tests/e2e-tls.sh .github/scripts/verify-postfix-upgrade.sh
+	python3 .github/scripts/publish-matrix.py --self-test
+	python3 .github/scripts/promote-tags.py --self-test
+	@set -eu; for script in \
+		scripts/fetch-postfix.sh \
+		scripts/docker-entrypoint.sh \
+		scripts/e2e-for-version.sh \
+		scripts/scan.sh \
+		tests/e2e.sh \
+		tests/e2e-tls.sh \
+		.github/scripts/verify-postfix-upgrade.sh; do \
+		sh -n "$$script"; \
+	done
 
 build:
 	DOCKER_BUILDKIT=1 docker build \
 		--build-arg BASE_IMAGE="$(BASE_IMAGE)" \
 		--build-arg POSTFIX_VERSION="$(VERSION)" \
 		--build-arg POSTFIX_SHA256="$(SHA256)" \
+		--build-arg POSTFIX_MIRROR="$(MIRROR)" \
+		--build-arg POSTFIX_KEY_FILE="$(KEY_FILE)" \
+		--build-arg POSTFIX_FINGERPRINT="$(FINGERPRINT)" \
 		--target runtime \
 		--tag "$(IMAGE)" \
 		.
@@ -63,6 +84,9 @@ build-all:
 			--build-arg BASE_IMAGE="$(BASE_IMAGE)" \
 			--build-arg POSTFIX_VERSION="$$version" \
 			--build-arg POSTFIX_SHA256="$$sha256" \
+			--build-arg POSTFIX_MIRROR="$(MIRROR)" \
+			--build-arg POSTFIX_KEY_FILE="$(KEY_FILE)" \
+			--build-arg POSTFIX_FINGERPRINT="$(FINGERPRINT)" \
 			--target runtime \
 			--tag "$(IMAGE_PREFIX):$$standard_tag" \
 			.; \
@@ -71,6 +95,9 @@ build-all:
 			--build-arg BASE_IMAGE="$(BASE_IMAGE)" \
 			--build-arg POSTFIX_VERSION="$$version" \
 			--build-arg POSTFIX_SHA256="$$sha256" \
+			--build-arg POSTFIX_MIRROR="$(MIRROR)" \
+			--build-arg POSTFIX_KEY_FILE="$(KEY_FILE)" \
+			--build-arg POSTFIX_FINGERPRINT="$(FINGERPRINT)" \
 			--target dev \
 			--tag "$(IMAGE_PREFIX):$$dev_tag" \
 			.; \

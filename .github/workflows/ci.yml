@@ -97,12 +97,20 @@ jobs:
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
-          failed=0
+          set --
           for result in $RESULTS; do
-            case "$result" in
-              success|skipped) ;;
-              *) echo "required job did not pass: $result"; failed=1 ;;
-            esac
+            set -- "$@" "$result"
+          done
+          [ "$#" -eq 4 ] || {
+            echo "ci-success: expected 4 required results, got $#" >&2
+            exit 1
+          }
+          failed=0
+          for result in "$@"; do
+            if [ "$result" != success ]; then
+              echo "required job did not pass: $result" >&2
+              failed=1
+            fi
           done
           [ "$failed" -eq 0 ] || {
             echo 'ci-success: one or more required jobs did not pass' >&2

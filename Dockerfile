@@ -6,6 +6,8 @@ FROM ${BASE_IMAGE} AS build
 ARG POSTFIX_VERSION
 ARG POSTFIX_SHA256
 ARG POSTFIX_MIRROR=https://postfix.mirrors.ovh.net/postfix-release
+ARG POSTFIX_KEY_FILE=keys/wietse.gpg
+ARG POSTFIX_FINGERPRINT=622C7C012254C186677469C50C0B590E80CA15A7
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
@@ -33,7 +35,7 @@ RUN mkdir -p /usr/local/uname-shim \
     && chmod 0755 /usr/local/uname-shim/uname
 ENV PATH="/usr/local/uname-shim:${PATH}"
 
-COPY keys/wietse.gpg /tmp/wietse.gpg
+COPY ${POSTFIX_KEY_FILE} /tmp/wietse.gpg
 COPY scripts/fetch-postfix.sh /usr/local/bin/fetch-postfix
 RUN chmod 0755 /usr/local/bin/fetch-postfix \
     && fetch-postfix "$POSTFIX_VERSION" "$POSTFIX_SHA256" /tmp/postfix.tar.gz \
@@ -105,6 +107,8 @@ RUN apt-get update \
 
 COPY --from=build /stage/ /
 COPY LICENSE /usr/share/doc/postfix/LICENSE
+COPY NOTICE /usr/share/doc/postfix/NOTICE
+COPY versions/postfix.json /usr/share/doc/postfix/source-manifest.json
 COPY config/main.cf /etc/postfix/main.cf
 COPY config/master.cf /etc/postfix/master.cf
 COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint
