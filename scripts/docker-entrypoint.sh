@@ -10,7 +10,7 @@ stop_requested=0
 on_signal() {
     stop_requested=1
     if [ -n "${master_pid:-}" ]; then
-        postfix stop >/dev/null 2>&1 || true
+        postfix stop || true
     fi
 }
 
