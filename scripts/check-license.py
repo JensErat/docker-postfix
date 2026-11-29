@@ -52,9 +52,8 @@ NOTICE_MARKERS = (
 )
 
 FROM_RE = re.compile(r"^\s*FROM\s+\S+(?:\s+AS\s+(\S+))?\s*$", re.IGNORECASE)
-LABEL_RE = re.compile(
-    r"org\.opencontainers\.image\.licenses\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\\]+))",
-    re.IGNORECASE,
+HEREDOC_START_RE = re.compile(
+    r"^\s*(?:RUN|COPY)\s+.*<<-?\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE
 )
 
 
@@ -86,12 +85,21 @@ def manifest_source_url(root: Path, problems: list[str]) -> str | None:
 
 
 def logical_instructions(dockerfile: str) -> list[str]:
-    """Join continued Dockerfile instructions and drop comments/blank lines."""
+    """Join continued instructions, drop comments, and skip heredoc bodies."""
     instructions: list[str] = []
     parts: list[str] = []
+    heredoc_end: str | None = None
     for raw in dockerfile.splitlines():
         line = raw.strip()
+        if heredoc_end is not None:
+            if line == heredoc_end:
+                heredoc_end = None
+            continue
         if not line or line.startswith("#"):
+            continue
+        heredoc = HEREDOC_START_RE.match(line)
+        if heredoc:
+            heredoc_end = heredoc.group(1)
             continue
         continued = line.endswith("\\")
         parts.append(line[:-1].strip() if continued else line)
@@ -101,6 +109,53 @@ def logical_instructions(dockerfile: str) -> list[str]:
     if parts:
         instructions.append(" ".join(part for part in parts if part))
     return instructions
+
+
+def label_pairs(instruction: str) -> list[tuple[str, str]]:
+    """Tokenize LABEL key=value pairs, recognizing quoted values only."""
+    rest = instruction[5:].strip()  # strip the leading LABEL keyword
+    pairs: list[tuple[str, str]] = []
+    index = 0
+    while index < len(rest):
+        while index < len(rest) and rest[index].isspace():
+            index += 1
+        if index >= len(rest):
+            break
+        key_start = index
+        while index < len(rest) and rest[index] not in "= \t":
+            index += 1
+        key = rest[key_start:index]
+        while index < len(rest) and rest[index].isspace():
+            index += 1
+        if index >= len(rest) or rest[index] != "=":
+            break
+        index += 1
+        while index < len(rest) and rest[index].isspace():
+            index += 1
+        if index >= len(rest):
+            break
+
+        quote = rest[index] if rest[index] in "\"'" else None
+        if quote:
+            index += 1
+            value_start = index
+            while index < len(rest):
+                if rest[index] == "\\" and index + 1 < len(rest):
+                    index += 2
+                    continue
+                if rest[index] == quote:
+                    break
+                index += 1
+            value = rest[value_start:index]
+            if index < len(rest):
+                index += 1
+        else:
+            value_start = index
+            while index < len(rest) and not rest[index].isspace():
+                index += 1
+            value = rest[value_start:index]
+        pairs.append((key, value.strip()))
+    return pairs
 
 
 def oci_license_values(dockerfile: str) -> dict[str, list[str]]:
@@ -115,10 +170,9 @@ def oci_license_values(dockerfile: str) -> dict[str, list[str]]:
             continue
         if not re.match(r"^LABEL\s+", instruction, re.IGNORECASE):
             continue
-        label_match = LABEL_RE.search(instruction)
-        if label_match and current is not None:
-            value = next(group for group in label_match.groups() if group is not None)
-            stages[current].append(value.strip())
+        for key, value in label_pairs(instruction):
+            if key.casefold() == OCI_LICENSE_KEY.casefold() and current is not None:
+                stages[current].append(value)
     return stages
 
 
@@ -226,6 +280,28 @@ def self_test() -> None:
         problems = verify(root)
         assert any("runtime stage" in problem for problem in problems), problems
         assert any("dev stage" in problem for problem in problems), problems
+
+        fixtures(root)
+        quoted_value = (
+            "FROM debian:13-slim AS runtime\n"
+            f'LABEL description="{OCI_LICENSE_KEY}=\'{EXPECTED_LABEL}\'"\n'
+            "FROM runtime AS dev\n"
+        )
+        (root / DOCKERFILE).write_text(quoted_value, encoding="utf-8")
+        problems = verify(root)
+        assert any("runtime stage" in problem for problem in problems), problems
+
+        fixtures(root)
+        heredoc_fake = (
+            "FROM debian:13-slim AS runtime\n"
+            "RUN <<EOF\n"
+            f"LABEL {OCI_LICENSE_KEY}=\"{EXPECTED_LABEL}\"\n"
+            "EOF\n"
+            "FROM runtime AS dev\n"
+        )
+        (root / DOCKERFILE).write_text(heredoc_fake, encoding="utf-8")
+        problems = verify(root)
+        assert any("runtime stage" in problem for problem in problems), problems
 
 
 def main() -> int:

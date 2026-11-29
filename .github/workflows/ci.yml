@@ -65,7 +65,9 @@ jobs:
       - name: Upstream audit parser fixtures
         run: python3 scripts/check-upstream.py --self-test
       - name: License and notice verification
-        run: python3 scripts/check-license.py
+        run: |
+          python3 scripts/check-license.py
+          python3 scripts/check-license.py --self-test
 
   golden-path:
     name: make check / build / e2e

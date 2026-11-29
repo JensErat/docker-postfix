@@ -69,8 +69,25 @@ def validate(data: dict) -> None:
     base_url = source.get("baseUrl", "")
     require_type(base_url, str, "source.baseUrl")
     parsed = urlparse(base_url)
-    if parsed.scheme != "https" or not parsed.netloc:
-        raise ValueError("source.baseUrl must be an HTTPS URL with a hostname")
+    if parsed.scheme != "https":
+        raise ValueError("source.baseUrl must use HTTPS")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("source.baseUrl must not contain userinfo")
+    if parsed.query or parsed.fragment:
+        raise ValueError("source.baseUrl must not contain a query or fragment")
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in base_url):
+        raise ValueError("source.baseUrl must not contain control characters")
+    hostname = parsed.hostname
+    if not hostname or not re.fullmatch(
+        r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*",
+        hostname,
+        re.ASCII,
+    ):
+        raise ValueError("source.baseUrl must have a valid hostname")
+    try:
+        parsed.port
+    except ValueError as error:
+        raise ValueError(f"source.baseUrl has an invalid port: {error}") from error
 
     fingerprint = source.get("gpgFingerprint", "")
     require_type(fingerprint, str, "source.gpgFingerprint")
@@ -133,6 +150,11 @@ def self_test() -> None:
     bad_cases: list[dict] = [
         {**valid, "schemaVersion": True},
         {**valid, "source": {**valid["source"], "baseUrl": "http://example.test"}},
+        {**valid, "source": {**valid["source"], "baseUrl": "https://:443/base"}},
+        {**valid, "source": {**valid["source"], "baseUrl": "https://user@:443/base"}},
+        {**valid, "source": {**valid["source"], "baseUrl": "https://example.test/base?x=1"}},
+        {**valid, "source": {**valid["source"], "baseUrl": "https://example.test/base#frag"}},
+        {**valid, "source": {**valid["source"], "baseUrl": "https://example.test:99999/base"}},
         {**valid, "source": {**valid["source"], "gpgFingerprint": "0" * 40}},
         {**valid, "source": {**valid["source"], "gpgKey": "../etc/passwd"}},
         {**valid, "releases": [{**valid["releases"][0], "sha256": "0" * 63}]},
