@@ -2,8 +2,16 @@
 
 These scripts exercise a built `docker-postfix` image using only the Docker
 CLI, `python3` and (for TLS) the host `openssl` binary. They create throwaway
-containers, networks are limited to the default Docker bridge, and no
-`--privileged` flag, host mount or Docker socket is used.
+containers and per-run networks, never use `--privileged` or the Docker socket,
+and bind-mount only purpose-built temporary configuration/queue directories.
+The SMTP sink runs in its own container on the same dedicated network as
+Postfix; its code is copied into the container and its messages use a Docker
+volume, so no host code mount or published sink port is required.
+
+The helper images are pinned by registry digest:
+
+- `alpine:latest@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf`
+- `python:3-alpine@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd`
 
 ## Running
 
@@ -13,8 +21,14 @@ From the repository root:
 make e2e                                  # tests/e2e.sh against $(IMAGE)
 tests/e2e.sh jenserat/postfix:3.11.8-bootstrap
 tests/e2e-tls.sh jenserat/postfix:3.11.8-bootstrap
+tests/e2e-cancellation.py jenserat/postfix:3.11.8-bootstrap
 scripts/scan.sh jenserat/postfix:3.11.8-bootstrap
 ```
+
+The cancellation check interrupts the standard harness with SIGTERM, the
+per-version wrapper with SIGINT, and the TLS harness with SIGTERM after a real
+container exists. It requires exit status 143/130/143 and verifies that the
+container, sink volume and dedicated network are removed.
 
 Optional inputs:
 
@@ -22,20 +36,28 @@ Optional inputs:
 | --- | --- | --- |
 | second positional argument or `DEV_IMAGE` | `tests/e2e.sh` | dev image to run tool assertions against |
 | `DEV_IMAGE_TOOLS` | `tests/e2e.sh` | space-separated tool list (default `postconf postfix postqueue postsuper`) |
-| `SINK_PORT` / `SMTP_PORT` | `tests/e2e.sh` | host ports for the standard run (defaults 2525 / 2526) |
-| `HARD_SINK_PORT` / `HARD_SMTP_PORT` | `tests/e2e.sh` | host ports for the hardened run (defaults 2535 / 2536) |
-| `PERSIST_DEAD_SINK_PORT` / `PERSIST_SINK_PORT` / `PERSIST_SMTP_PORT` | `tests/e2e.sh` | host ports for the queued-mail persistence case (defaults 2545 / 2544 / 2543) |
+| `SMTP_PORT` | `tests/e2e.sh` | host port for the standard run (default 2526) |
+| `HARD_SMTP_PORT` | `tests/e2e.sh` | host port for the hardened run (default 2536) |
+| `PERSIST_SMTP_PORT` | `tests/e2e.sh` | host port for the queued-mail persistence case (default 2543) |
 | `BAD_CONFIG_SMTP_PORT` | `tests/e2e.sh` | host port for the invalid-configuration case (default 2548) |
 | `BAD_CONFIG_TIMEOUT` | `tests/e2e.sh` | seconds allowed for the invalid-config container to exit (default 30) |
+| `SINK_READY_TIMEOUT` | `tests/e2e.sh` | seconds allowed for authenticated sink readiness (default 15) |
+| `MESSAGE_TIMEOUT` | `tests/e2e.sh` | seconds allowed for an exact sink message assertion (default 30) |
+| `POSTFIX_START_TIMEOUT` | `tests/e2e.sh` | seconds allowed for `postfix status` after container start/restart (default 30) |
 | `STDOUT_PROOF_START_TIMEOUT` | `tests/e2e.sh` | seconds allowed for the daemon-start line to reach stdout (default 30) |
 | `STDOUT_PROOF_STOP_TIMEOUT` | `tests/e2e.sh` | seconds allowed for orderly termination of the stdout-proof container (default 15) |
 | `TLS_SMTP_PORT` / `TLS_ENCRYPT_PORT` | `tests/e2e-tls.sh` | host ports for TLS tests (defaults 2546 / 2547) |
 | `IMAGE` | `scripts/scan.sh` | default scan target when no argument is given |
 | `SCAN_OUTPUT_DIR` | `scripts/scan.sh` | where SBOM and scan JSON are written |
 
-All temporary directories live under `/tmp` and are removed on exit.
-Certificates and private keys are generated into a temp directory, mounted
-read-only into the container, and never committed to this repository.
+All temporary directories live under `/tmp` (or `/tmp/opencode` for the
+per-version wrapper) and are removed on exit. Certificates and private keys are
+generated into a temp directory, mounted read-only into the container, and
+never committed to this repository.
+
+`EXIT` traps own cleanup only. `INT` and `TERM` traps exit with statuses 130 and
+143 so cancellation cannot resume the harness; the per-version wrapper forwards
+those signals to the child process group before its own cleanup runs.
 
 ## What is covered
 
@@ -43,11 +65,17 @@ read-only into the container, and never committed to this repository.
 
 - exact version from `postconf mail_version` matches `versions/postfix.json`;
 - `postfix check` passes with the test configuration mounted;
-- standard SMTP delivery to the Python sink (`tests/smtp_sink.py`);
-- open-relay rejection from a non-trusted client on the Docker bridge: the
-  Python heredoc is forwarded with `docker run -i`, `MAIL FROM` must return
+- standard SMTP delivery to the Python sink (`tests/smtp_sink.py`) on a
+  per-run Docker network. Readiness connects through the sink container's
+  non-loopback interface and requires a random banner token, container PID 1,
+  the `/smtp_sink.py` command line, and a matching `/proc` start time. Message
+  assertions read only that sink's Docker volume and require its random sink
+  token, exact envelope headers and exact body;
+- open-relay rejection from a non-trusted peer on the dedicated test network:
+  the Python heredoc is forwarded with `docker run -i`, `MAIL FROM` must return
   250, and `RCPT TO` must return a permanent 5xx (a 554 is a tuple, not an
-  exception), so the test fails if the relay is open;
+  exception), so the test fails if the relay is open. Only loopback and the
+  network gateway used by host-published SMTP are trusted;
 - stdout logging (`maillog_file = /dev/stdout`) with no syslog socket mounted.
   The stream-proof container is named and tracked by the cleanup trap; startup
   is proven by polling stdout for the daemon-start line until
@@ -59,13 +87,16 @@ read-only into the container, and never committed to this repository.
   exit state (not 137/SIGKILL, not OOM-killed) and the orderly-stop log line;
 - queued-mail persistence: with the sink unavailable a uniquely addressed
   message is queued, Postfix is stopped, then restarted on the same queue/data
-  volumes with a working sink; `postqueue -f` must deliver it and drain the
-  queue;
+  volumes with a working sink; a bounded `postqueue -f` retry must deliver the
+  same message and drain the queue. The final assertion requires the unique
+  subject, sender, recipient, exact persisted body and new sink token, not just
+  a subject substring;
 - invalid configuration fail-fast: a main.cf with `inet_protocols = bogus`
-  must exit non-zero with a fatal error before SMTP is reachable. The process
-  and SMTP port are watched concurrently until process exit or a bounded
-  `BAD_CONFIG_TIMEOUT` deadline; a late SMTP greeting fails immediately, and a
-  timeout dumps the container logs and fails rather than hanging. The
+  must exit non-zero before SMTP is reachable and log the specific
+  `postfix: fatal: unknown inet_protocols value "bogus" in "bogus"` line. The
+  process and SMTP port are watched concurrently until process exit or a
+  bounded `BAD_CONFIG_TIMEOUT` deadline; a late SMTP greeting fails immediately,
+  and a timeout dumps the container logs and fails rather than hanging. The
   invalid-config container and its `docker run` client are tracked in the
   cleanup trap;
 - hardened run (details below) repeating delivery, postdrop injection,
@@ -92,7 +123,9 @@ read-only into the container, and never committed to this repository.
   probes for those cases run on every invocation before the handshake;
 - starts a second `smtpd` on container port 2547 with
   `smtpd_tls_security_level=encrypt`, verifies plaintext `MAIL FROM` is
-  refused with `530 5.7.0` and accepted after STARTTLS.
+  refused with `530 5.7.0` and accepted after STARTTLS. All acceptance checks
+  use an explicit `require()` helper rather than Python `assert`, so
+  `PYTHONOPTIMIZE=1` / `python -O` cannot remove them.
 
 ### CLI limitation: stdout vs stderr
 
@@ -163,9 +196,6 @@ this test does not depend on it being present.
 
 ## Deferred follow-ups
 
-- Issue #13 covers pinning the `alpine:latest` / `python:3-alpine` helper
-  images by digest, adding a dedicated test interface for the SMTP sink, and
-  splitting the `EXIT` cleanup trap from the `INT`/`TERM` traps. These are
-  intentionally not implemented here.
 - Issue #14 covers making `scripts/scan.sh` fail closed on scanner errors;
-  that script is unchanged here.
+  that script is unchanged here. Issue #20 also contains non-test follow-ups
+  outside this harness; its test-related items are covered by this suite.

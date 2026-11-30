@@ -11,14 +11,18 @@ set -eu
 image=${1:-jenserat/postfix:3.11.8-bootstrap}
 dev_image=${2:-${DEV_IMAGE:-}}
 dev_tools=${DEV_IMAGE_TOOLS:-postconf postfix postqueue postsuper}
+alpine_image=alpine:latest@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+python_image=python:3-alpine@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd
 work=$(mktemp -d /tmp/postfix-e2e.XXXXXX)
-container=postfix-e2e-$(basename "$work")
-sink_port=${SINK_PORT:-2525}
+run_id=$(basename "$work")
+run_token=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+container=postfix-e2e-$run_id
+network=postfix-e2e-net-$run_id
+sink_container=
+sink_volume=
+sink_token=
 smtp_port=${SMTP_PORT:-2526}
-hard_sink_port=${HARD_SINK_PORT:-2535}
 hard_smtp_port=${HARD_SMTP_PORT:-2536}
-persist_dead_sink_port=${PERSIST_DEAD_SINK_PORT:-2545}
-persist_sink_port=${PERSIST_SINK_PORT:-2544}
 persist_smtp_port=${PERSIST_SMTP_PORT:-2543}
 bad_smtp_port=${BAD_CONFIG_SMTP_PORT:-2548}
 
@@ -33,7 +37,21 @@ hardened_caps="--cap-drop ALL \
     --cap-add SETGID \
     --cap-add SETUID"
 
+stop_sink() {
+    if [ -n "${sink_container:-}" ]; then
+        docker rm -f "$sink_container" >/dev/null 2>&1 || true
+        sink_container=
+    fi
+    if [ -n "${sink_volume:-}" ]; then
+        docker volume rm --force "$sink_volume" >/dev/null 2>&1 || true
+        sink_volume=
+    fi
+    sink_token=
+}
+
 cleanup() {
+    # A second cancellation must not interrupt resource cleanup halfway through.
+    trap '' INT TERM
     docker rm -f "$container" >/dev/null 2>&1 || true
     # The stdout stream-proof runs its own named container; a failure or
     # interrupt must not leave it running over a deleted work directory.
@@ -49,75 +67,211 @@ cleanup() {
     if [ -n "${bad_container:-}" ]; then
         docker rm -f "$bad_container" >/dev/null 2>&1 || true
     fi
-    if [ -n "${sink_pid:-}" ]; then
-        kill "$sink_pid" >/dev/null 2>&1 || true
-        wait "$sink_pid" 2>/dev/null || true
-    fi
-    if [ -n "${hard_sink_pid:-}" ]; then
-        kill "$hard_sink_pid" >/dev/null 2>&1 || true
-        wait "$hard_sink_pid" 2>/dev/null || true
-    fi
-    if [ -n "${persist_sink_pid:-}" ]; then
-        kill "$persist_sink_pid" >/dev/null 2>&1 || true
-        wait "$persist_sink_pid" 2>/dev/null || true
-    fi
-    docker run --rm --user root --volume "$work:/work" alpine:latest \
+    stop_sink
+    docker network rm "$network" >/dev/null 2>&1 || true
+    docker run --rm --user root --volume "$work:/work" "$alpine_image" \
         sh -c 'rm -rf /work/* /work/.[!.]*' >/dev/null 2>&1 || true
     rmdir "$work" >/dev/null 2>&1 || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 wait_for_sink() {
-    python3 - "$1" <<'PY'
-import socket
-import sys
-import time
-
-port = int(sys.argv[1])
-for _ in range(100):
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-            sys.exit(0)
-    except OSError:
-        time.sleep(0.1)
-raise SystemExit("SMTP sink did not start")
-PY
-}
-
-wait_for_postfix() {
-    python3 - "$1" <<'PY'
+    python3 - "$1" "$2" "${SINK_READY_TIMEOUT:-15}" <<'PY'
 import subprocess
 import sys
 import time
 
-container = sys.argv[1]
-for _ in range(100):
-    result = subprocess.run(
-        ["docker", "exec", container, "postfix", "status"],
-        stdout=subprocess.DEVNULL,
+container, expected_token, timeout = sys.argv[1], sys.argv[2], float(sys.argv[3])
+probe = r'''
+import json
+import os
+import pathlib
+import socket
+import sys
+
+ready = json.loads(pathlib.Path("/messages/ready.json").read_text(encoding="utf-8"))
+pid = ready["pid"]
+if pid != 1:
+    raise SystemExit("sink readiness PID is not container PID 1: %r" % pid)
+cmdline = pathlib.Path("/proc/1/cmdline").read_bytes().split(b"\0")
+if b"/smtp_sink.py" not in cmdline:
+    raise SystemExit("container PID 1 is not the harness SMTP sink")
+os.kill(pid, 0)
+stat = pathlib.Path("/proc/%d/stat" % pid).read_text(encoding="ascii")
+start_time = stat.rsplit(")", 1)[1].split()[19]
+if start_time != ready["start_time"]:
+    raise SystemExit("sink readiness PID was reused")
+if ready["banner_token"] != sys.argv[1]:
+    raise SystemExit("sink readiness banner token mismatch")
+with socket.create_connection((ready["host"], ready["port"]), timeout=1) as sock:
+    with sock.makefile("rb") as stream:
+        banner = stream.readline(256)
+expected = ("220 e2e-sink %s ESMTP\r\n" % sys.argv[1]).encode("ascii")
+if banner != expected:
+    raise SystemExit("unexpected SMTP sink banner: %r" % banner)
+'''
+deadline = time.monotonic() + timeout
+last_error = "no probe output"
+while time.monotonic() < deadline:
+    try:
+        result = subprocess.run(
+            ["docker", "exec", container, "python3", "-c", probe, expected_token],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=2,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        last_error = "sink readiness probe timed out"
+    else:
+        if result.returncode == 0:
+            sys.exit(0)
+        last_error = result.stdout.decode("utf-8", errors="replace").strip()
+    time.sleep(0.1)
+raise SystemExit(
+    "harness-owned SMTP sink did not become ready within %gs: %s"
+    % (timeout, last_error)
+)
+PY
+}
+
+start_sink() {
+    stop_sink
+    sink_token=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+    sink_container=postfix-e2e-sink-$run_id
+    sink_volume=$sink_container-messages
+    docker volume create "$sink_volume" >/dev/null
+    # Copy the helper into an image container instead of bind-mounting host code
+    # or relying on detached stdin semantics, which differ across Docker versions.
+    docker create \
+        --name "$sink_container" \
+        --network "$network" \
+        --network-alias smtp-sink \
+        --volume "$sink_volume:/messages" \
+        "$python_image" python3 /smtp_sink.py \
+        --port 2525 \
+        --output /messages/messages.txt \
+        --ready-file /messages/ready.json \
+        --banner-token "$sink_token" >/dev/null
+    docker cp tests/smtp_sink.py "$sink_container:/smtp_sink.py"
+    docker start "$sink_container" >/dev/null
+    wait_for_sink "$sink_container" "$sink_token"
+}
+
+wait_for_postfix() {
+    python3 - "$1" "${POSTFIX_START_TIMEOUT:-30}" <<'PY'
+import subprocess
+import sys
+import time
+
+container, timeout = sys.argv[1], float(sys.argv[2])
+deadline = time.monotonic() + timeout
+while time.monotonic() < deadline:
+    try:
+        result = subprocess.run(
+            ["docker", "exec", container, "postfix", "status"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        result = None
+    if result is not None and result.returncode == 0:
+        sys.exit(0)
+    state = subprocess.run(
+        ["docker", "inspect", "--format", "{{.State.Running}}", container],
+        stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        text=True,
+        timeout=2,
         check=False,
     )
-    if result.returncode == 0:
-        sys.exit(0)
+    if state.returncode == 0 and state.stdout.strip() == "false":
+        logs = subprocess.run(
+            ["docker", "logs", container],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        raise SystemExit("Postfix container exited during startup:\n" + logs.stdout)
     time.sleep(0.1)
-raise SystemExit("Postfix did not start")
+logs = subprocess.run(
+    ["docker", "logs", container],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=5,
+    check=False,
+)
+raise SystemExit("Postfix did not start within %gs:\n%s" % (timeout, logs.stdout))
 PY
 }
 
 wait_for_message() {
-    python3 - "$1" "$2" <<'PY'
-import pathlib
+    # wait_for_message <subject> <sender> <recipient> <exact-body>
+    python3 - "$sink_container" "$sink_token" "$1" "$2" "$3" "$4" \
+        "${MESSAGE_TIMEOUT:-30}" <<'PY'
+import json
+import subprocess
 import sys
 import time
 
-output = pathlib.Path(sys.argv[1])
-needle = sys.argv[2]
-for _ in range(200):
-    if output.exists() and needle in output.read_text(errors="replace"):
-        sys.exit(0)
+container, token, subject, sender, recipient, body, timeout = (
+    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6],
+    float(sys.argv[7]),
+)
+expected_headers = {
+    "From: " + sender,
+    "To: " + recipient,
+    "Subject: " + subject,
+}
+
+
+def matches(record):
+    if not isinstance(record, dict) or record.get("sink_token") != token:
+        return False
+    message = record.get("message")
+    if not isinstance(message, str):
+        return False
+    header_block, separator, actual_body = message.partition("\r\n\r\n")
+    if not separator:
+        return False
+    headers = set(header_block.split("\r\n"))
+    # Every harness message is submitted with one terminating CRLF; require it
+    # exactly rather than accepting a body prefix or an injected extra line.
+    return expected_headers <= headers and actual_body == body + "\r\n"
+
+
+deadline = time.monotonic() + timeout
+last_output = ""
+while time.monotonic() < deadline:
+    result = subprocess.run(
+        ["docker", "exec", container, "cat", "/messages/messages.txt"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=2,
+        check=False,
+    )
+    if result.returncode == 0:
+        last_output = result.stdout.decode("utf-8", errors="replace")
+        for line in last_output.splitlines():
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if matches(record):
+                sys.exit(0)
     time.sleep(0.1)
-raise SystemExit("message %r was not delivered to the SMTP sink" % needle)
+raise SystemExit(
+    "message %r with exact envelope/body was not delivered to the harness-owned "
+    "SMTP sink within %gs; sink output: %r"
+    % (subject, timeout, last_output)
+)
 PY
 }
 
@@ -139,6 +293,29 @@ for _ in range(200):
         sys.exit(0)
     time.sleep(0.1)
 raise SystemExit("message from %s was not queued" % sender)
+PY
+}
+
+flush_queue() {
+    python3 - "$1" <<'PY'
+import subprocess
+import sys
+import time
+
+container = sys.argv[1]
+last_output = ""
+for _ in range(100):
+    result = subprocess.run(
+        ["docker", "exec", container, "postqueue", "-f"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+    )
+    last_output = result.stdout.decode("utf-8", errors="replace")
+    if result.returncode == 0:
+        sys.exit(0)
+    time.sleep(0.1)
+raise SystemExit("postqueue -f did not succeed:\n" + last_output)
 PY
 }
 
@@ -193,6 +370,7 @@ prove_stdout_logging() {
         "${STDOUT_PROOF_START_TIMEOUT:-30}" "${STDOUT_PROOF_STOP_TIMEOUT:-15}" \
         -- docker run \
         --name "$stdout_proof_container" \
+        --network "$network" \
         --volume "$work/config/main.cf:/etc/postfix/main.cf:ro" \
         --volume "$work/queue:/var/spool/postfix" \
         --volume "$work/data:/var/lib/postfix" \
@@ -290,26 +468,26 @@ PY
 }
 
 make_config() {
-    # make_config <config-dir> <sink-port>
+    # make_config <config-dir>: only the per-run network gateway is trusted so
+    # host-published SMTP works while peer containers remain untrusted relay clients.
     config_dir=$1
-    sink=$2
     mkdir -p "$config_dir"
     cp config/main.cf "$config_dir/main.cf"
-    gateway=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+    gateway=$(docker network inspect "$network" --format '{{(index .IPAM.Config 0).Gateway}}')
     sed -i "s|^mynetworks = .*|mynetworks = 127.0.0.0/8, [::1]/128, $gateway/32|" "$config_dir/main.cf"
     cat >> "$config_dir/main.cf" <<EOF
 
-relayhost = [$gateway]:$sink
+relayhost = [smtp-sink]:2525
 EOF
 }
 
-reject_bridge_relay() {
-    # reject_bridge_relay <container-name>
+reject_untrusted_relay() {
+    # reject_untrusted_relay <container-name>
     target=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1")
     # -i is required: without it Docker never forwards this heredoc to python3.
     # smtplib.SMTP.rcpt() returns a (code, message) tuple for normal refusals;
     # it does not raise SMTPRecipientsRefused for a 554 reply.
-    docker run --rm -i --network bridge python:3-alpine python3 - "$target" <<'PY'
+    docker run --rm -i --network "$network" "$python_image" python3 - "$target" <<'PY'
 import smtplib
 import sys
 
@@ -346,6 +524,8 @@ stop_and_check_exit() {
     }
 }
 
+docker network create --driver bridge "$network" >/dev/null
+
 # ---------------------------------------------------------------------------
 # 1. Exact version reported by postconf.
 # ---------------------------------------------------------------------------
@@ -362,7 +542,7 @@ echo "version check passed ($reported)"
 #    presence, configuration audit and graceful SIGTERM.
 # ---------------------------------------------------------------------------
 mkdir -p "$work/config" "$work/queue" "$work/data"
-make_config "$work/config" "$sink_port"
+make_config "$work/config"
 
 docker run --rm \
     --volume "$work/queue:/var/spool/postfix" \
@@ -372,12 +552,11 @@ docker run --rm \
     --volume "$work/config:/etc/postfix" \
     "$image" chown root:root /etc/postfix/main.cf >/dev/null
 
-python3 tests/smtp_sink.py --port "$sink_port" --output "$work/messages.txt" &
-sink_pid=$!
-wait_for_sink "$sink_port"
+start_sink
 
 docker run --detach \
     --name "$container" \
+    --network "$network" \
     --publish "127.0.0.1:$smtp_port:25" \
     --add-host host.docker.internal:host-gateway \
     --volume "$work/config/main.cf:/etc/postfix/main.cf:ro" \
@@ -389,23 +568,24 @@ wait_for_postfix "$container"
 docker exec "$container" postfix check
 echo "postfix check passed (standard run)"
 
-python3 - "$smtp_port" <<'PY'
+standard_subject="docker-postfix e2e $run_token"
+standard_body="delivery check $run_token"
+python3 - "$smtp_port" "$standard_subject" "$standard_body" <<'PY'
 import smtplib
 import sys
 
 port = int(sys.argv[1])
-message = """From: sender@example.test\r
-To: recipient@example.test\r
-Subject: docker-postfix e2e\r
-\r
-delivery check\r
-"""
+subject, body = sys.argv[2], sys.argv[3]
+message = (
+    "From: sender@example.test\r\nTo: recipient@example.test\r\n"
+    "Subject: %s\r\n\r\n%s\r\n" % (subject, body)
+)
 with smtplib.SMTP("127.0.0.1", port, timeout=10) as client:
     client.sendmail("sender@example.test", ["recipient@example.test"], message)
 PY
-wait_for_message "$work/messages.txt" "docker-postfix e2e"
+wait_for_message "$standard_subject" sender@example.test recipient@example.test "$standard_body"
 
-reject_bridge_relay "$container"
+reject_untrusted_relay "$container"
 
 docker logs "$container" 2>&1 | grep -q "connect from" || {
     echo "no Postfix connection log found" >&2
@@ -420,6 +600,7 @@ echo "standard delivery, relay rejection and log presence passed"
 
 stop_and_check_exit "$container"
 docker rm "$container" >/dev/null
+stop_sink
 
 # ---------------------------------------------------------------------------
 # 3. Stream separation: docker logs merges stdout and stderr, so run Postfix
@@ -434,8 +615,8 @@ prove_stdout_logging
 # ---------------------------------------------------------------------------
 mkdir -p "$work/persist-dead-config" "$work/persist-config" \
     "$work/persist-queue" "$work/persist-data"
-make_config "$work/persist-dead-config" "$persist_dead_sink_port"
-make_config "$work/persist-config" "$persist_sink_port"
+make_config "$work/persist-dead-config"
+make_config "$work/persist-config"
 docker run --rm \
     --volume "$work/persist-queue:/var/spool/postfix" \
     --volume "$work/persist-data:/var/lib/postfix" \
@@ -446,12 +627,14 @@ for persist_config in "$work/persist-dead-config" "$work/persist-config"; do
         "$image" chown root:root /etc/postfix/main.cf >/dev/null
 done
 
-persist_id=$(date +%s)-$$
+persist_id=$run_token
 persist_sender="persist-$persist_id@example.test"
 persist_subject="queued persistence $persist_id"
+persist_body="persisted body $persist_id"
 
 docker run --detach \
     --name "$container" \
+    --network "$network" \
     --publish "127.0.0.1:$persist_smtp_port:25" \
     --add-host host.docker.internal:host-gateway \
     --volume "$work/persist-dead-config/main.cf:/etc/postfix/main.cf:ro" \
@@ -459,14 +642,14 @@ docker run --detach \
     --volume "$work/persist-data:/var/lib/postfix" \
     "$image" >/dev/null
 wait_for_postfix "$container"
-python3 - "$persist_smtp_port" "$persist_sender" "$persist_subject" <<'PY'
+python3 - "$persist_smtp_port" "$persist_sender" "$persist_subject" "$persist_body" <<'PY'
 import smtplib
 import sys
 
-port, sender, subject = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+port, sender, subject, body = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 message = (
-    "From: %s\r\nTo: recipient@example.test\r\nSubject: %s\r\n\r\npersisted body\r\n"
-    % (sender, subject)
+    "From: %s\r\nTo: recipient@example.test\r\nSubject: %s\r\n\r\n%s\r\n"
+    % (sender, subject, body)
 )
 with smtplib.SMTP("127.0.0.1", port, timeout=10) as client:
     client.sendmail(sender, ["recipient@example.test"], message)
@@ -475,13 +658,11 @@ wait_for_queued_sender "$container" "$persist_sender"
 stop_and_check_exit "$container"
 docker rm "$container" >/dev/null
 
-python3 tests/smtp_sink.py --port "$persist_sink_port" \
-    --output "$work/persist-messages.txt" &
-persist_sink_pid=$!
-wait_for_sink "$persist_sink_port"
+start_sink
 
 docker run --detach \
     --name "$container" \
+    --network "$network" \
     --publish "127.0.0.1:$persist_smtp_port:25" \
     --add-host host.docker.internal:host-gateway \
     --volume "$work/persist-config/main.cf:/etc/postfix/main.cf:ro" \
@@ -489,11 +670,12 @@ docker run --detach \
     --volume "$work/persist-data:/var/lib/postfix" \
     "$image" >/dev/null
 wait_for_postfix "$container"
-docker exec "$container" postqueue -f
-wait_for_message "$work/persist-messages.txt" "$persist_subject"
+flush_queue "$container"
+wait_for_message "$persist_subject" "$persist_sender" recipient@example.test "$persist_body"
 wait_for_empty_queue "$container"
 stop_and_check_exit "$container"
 docker rm "$container" >/dev/null
+stop_sink
 echo "queued-mail persistence passed (sink down at enqueue, drained after restart)"
 
 # ---------------------------------------------------------------------------
@@ -511,6 +693,7 @@ bad_container=postfix-e2e-bad-$(basename "$work")
 bad_timeout=${BAD_CONFIG_TIMEOUT:-30}
 set +e
 docker run --rm --name "$bad_container" \
+    --network "$network" \
     --publish "127.0.0.1:$bad_smtp_port:25" \
     --volume "$work/bad-config/main.cf:/etc/postfix/main.cf:ro" \
     "$image" >"$work/bad-config.log" 2>&1 &
@@ -574,8 +757,9 @@ set -e
     echo "invalid configuration exited successfully" >&2
     exit 1
 }
-grep -q 'fatal:' "$work/bad-config.log" || {
-    echo "no fatal configuration error logged" >&2
+grep -Fq 'postfix: fatal: unknown inet_protocols value "bogus" in "bogus"' \
+    "$work/bad-config.log" || {
+    echo "no meaningful inet_protocols/bogus fatal configuration error logged" >&2
     exit 1
 }
 echo "invalid-config fail-fast passed (exit $bad_code, SMTP never available)"
@@ -585,7 +769,7 @@ echo "invalid-config fail-fast passed (exit $bad_code, SMTP never available)"
 #    explicit minimal capabilities and no-new-privileges.
 # ---------------------------------------------------------------------------
 mkdir -p "$work/hard-config" "$work/hard-queue" "$work/hard-data"
-make_config "$work/hard-config" "$hard_sink_port"
+make_config "$work/hard-config"
 docker run --rm \
     --volume "$work/hard-queue:/var/spool/postfix" \
     --volume "$work/hard-data:/var/lib/postfix" \
@@ -594,13 +778,12 @@ docker run --rm \
     --volume "$work/hard-config:/etc/postfix" \
     "$image" chown root:root /etc/postfix/main.cf >/dev/null
 
-python3 tests/smtp_sink.py --port "$hard_sink_port" --output "$work/hard-messages.txt" &
-hard_sink_pid=$!
-wait_for_sink "$hard_sink_port"
+start_sink
 
 # shellcheck disable=SC2086
 docker run --detach \
     --name "$container" \
+    --network "$network" \
     --read-only \
     --tmpfs /tmp \
     --security-opt no-new-privileges:true \
@@ -614,37 +797,43 @@ docker run --detach \
 wait_for_postfix "$container"
 docker exec "$container" postfix check
 
-python3 - "$hard_smtp_port" <<'PY'
+hard_subject="hardened e2e $run_token"
+hard_body="delivery check $run_token"
+python3 - "$hard_smtp_port" "$hard_subject" "$hard_body" <<'PY'
 import smtplib
 import sys
 
 port = int(sys.argv[1])
-message = """From: sender@example.test\r
-To: recipient@example.test\r
-Subject: hardened e2e\r
-\r
-delivery check\r
-"""
+subject, body = sys.argv[2], sys.argv[3]
+message = (
+    "From: sender@example.test\r\nTo: recipient@example.test\r\n"
+    "Subject: %s\r\n\r\n%s\r\n" % (subject, body)
+)
 with smtplib.SMTP("127.0.0.1", port, timeout=10) as client:
     client.sendmail("sender@example.test", ["recipient@example.test"], message)
 PY
-wait_for_message "$work/hard-messages.txt" "hardened e2e"
+wait_for_message "$hard_subject" sender@example.test recipient@example.test "$hard_body"
 
 # postdrop is setgid postdrop; no-new-privileges must not break local injection.
+postdrop_subject="hardened postdrop $run_token"
+postdrop_body="postdrop check $run_token"
 docker exec --user postfix "$container" sh -c \
-    'printf "Subject: hardened postdrop\n\npostdrop check\n" | \
-     /usr/sbin/sendmail -oi -f sender@example.test recipient@example.test'
-wait_for_message "$work/hard-messages.txt" "postdrop check"
+    'printf "To: recipient@example.test\nSubject: %s\n\n%s\n" "$1" "$2" | \
+     /usr/sbin/sendmail -oi -f sender@example.test recipient@example.test' \
+    sh "$postdrop_subject" "$postdrop_body"
+wait_for_message "$postdrop_subject" sender@example.test recipient@example.test "$postdrop_body"
 
-reject_bridge_relay "$container"
+reject_untrusted_relay "$container"
 stop_and_check_exit "$container"
 docker rm "$container" >/dev/null
+stop_sink
 
 # Restart smoke check with the same writable volumes. Persistence is proven
 # separately in section 4 with a message that was queued while the sink was down.
 # shellcheck disable=SC2086
 docker run --detach \
     --name "$container" \
+    --network "$network" \
     --read-only \
     --tmpfs /tmp \
     --security-opt no-new-privileges:true \

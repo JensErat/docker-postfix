@@ -6,6 +6,7 @@
 set -eu
 
 image=${1:-jenserat/postfix:3.11.8-bootstrap}
+alpine_image=alpine:latest@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 work=$(mktemp -d /tmp/postfix-e2e-tls.XXXXXX)
 container=postfix-e2e-tls-$(basename "$work")
 tls_port=${TLS_SMTP_PORT:-2546}
@@ -13,12 +14,16 @@ encrypt_port=${TLS_ENCRYPT_PORT:-2547}
 container_encrypt_port=2547
 
 cleanup() {
+    # A second cancellation must not interrupt resource cleanup halfway through.
+    trap '' INT TERM
     docker rm -f "$container" >/dev/null 2>&1 || true
-    docker run --rm --user root --volume "$work:/work" alpine:latest \
+    docker run --rm --user root --volume "$work:/work" "$alpine_image" \
         sh -c 'rm -rf /work/* /work/.[!.]*' >/dev/null 2>&1 || true
     rmdir "$work" >/dev/null 2>&1 || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 wait_for_postfix() {
     python3 - "$1" <<'PY'
@@ -119,6 +124,13 @@ def docker_logs():
     )
     return result.stdout.decode("utf-8", errors="replace")
 
+
+def require(condition, message):
+    # Python -O / PYTHONOPTIMIZE removes assert statements; acceptance checks must not.
+    if not condition:
+        raise SystemExit(message)
+
+
 # Trust only our generated self-signed certificate; hostname is intentionally
 # not checked because the client connects to 127.0.0.1 while CN=localhost.
 context = ssl.create_default_context(cafile=cert)
@@ -180,13 +192,13 @@ print("downgrade evidence self-test passed (generic failures rejected)")
 # 1. Opportunistic STARTTLS on the standard smtp service.
 with smtplib.SMTP("127.0.0.1", starttls_port, timeout=10) as client:
     client.ehlo()
-    assert "starttls" in client.esmtp_features, "STARTTLS not advertised"
+    require("starttls" in client.esmtp_features, "STARTTLS not advertised")
     client.starttls(context=context)
     client.ehlo()
-    assert "starttls" not in client.esmtp_features, "STARTTLS offered twice"
+    require("starttls" not in client.esmtp_features, "STARTTLS offered twice")
     version = client.sock.version()
     # TLSv1 and TLSv1.1 must never satisfy this test.
-    assert version in ("TLSv1.2", "TLSv1.3"), "unsupported TLS version: %s" % version
+    require(version in ("TLSv1.2", "TLSv1.3"), "unsupported TLS version: %s" % version)
 print("STARTTLS handshake succeeded (%s)" % version)
 
 # 1b. A legacy-only client must not complete a handshake. Modern OpenSSL
@@ -236,14 +248,14 @@ print("TLS 1.0/1.1 downgrade rejected by server (%s)" % evidence)
 #    STARTTLS with the documented 5.7.0 status, then accepted afterwards.
 with smtplib.SMTP("127.0.0.1", encrypt_port, timeout=10) as client:
     client.ehlo()
-    assert "starttls" in client.esmtp_features, "encrypt service missing STARTTLS"
+    require("starttls" in client.esmtp_features, "encrypt service missing STARTTLS")
     code, message = client.mail("sender@example.test")
-    assert code == 530, "expected TLS-required refusal, got %s: %s" % (code, message)
-    assert b"5.7.0" in message, "expected 5.7.0 refusal, got %s: %s" % (code, message)
+    require(code == 530, "expected TLS-required refusal, got %s: %s" % (code, message))
+    require(b"5.7.0" in message, "expected 5.7.0 refusal, got %s: %s" % (code, message))
     client.starttls(context=context)
     client.ehlo()
     code, _ = client.mail("sender@example.test")
-    assert code == 250, "MAIL FROM after STARTTLS returned %s" % code
+    require(code == 250, "MAIL FROM after STARTTLS returned %s" % code)
     client.quit()
 print("encrypt-only STARTTLS handshake and 5.7.0 plaintext refusal succeeded")
 PY
