@@ -56,8 +56,10 @@ sh .github/scripts/verify-postfix-upgrade.sh 3.11.9 versions/postfix.json
 
 The expression permits only that script, one numeric three-component version,
 and the manifest path. It does not permit shell operators, extra arguments, or a
-different script. If the command in `.github/renovate.json5` changes, update the
-workflow allowlist in the same reviewed change.
+different script. `.github/scripts/check-renovate-allowlist.py` runs from
+`make check`, extracts both values, substitutes `3.11.999` for
+`{{{newVersion}}}`, and requires `re.fullmatch` to succeed. A one-sided edit to
+either file therefore fails locally and in PR CI.
 
 The runner must provide `sh`, `curl`, GnuPG, Python 3, and `sha256sum`. The script
 allows only HTTPS for the initial download and every redirect. It verifies the

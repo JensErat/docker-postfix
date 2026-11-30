@@ -88,11 +88,18 @@ jobs:
     name: Supported-version matrix
     uses: ./.github/workflows/build-test.yml
 
+  matrix-dev:
+    name: Supported-version dev matrix
+    uses: ./.github/workflows/build-test.yml
+    with:
+      flavor: dev
+      image-prefix: postfix-ci-dev
+
   # Stable, single job name used by branch protection and by Renovate automerge.
   ci-success:
     name: ci-success
     if: always()
-    needs: [pr-title, static-checks, golden-path, matrix]
+    needs: [pr-title, static-checks, golden-path, matrix, matrix-dev]
     runs-on: ubuntu-latest
     steps:
       - name: Aggregate required job results
@@ -103,8 +110,8 @@ jobs:
           for result in $RESULTS; do
             set -- "$@" "$result"
           done
-          [ "$#" -eq 4 ] || {
-            echo "ci-success: expected 4 required results, got $#" >&2
+          [ "$#" -eq 5 ] || {
+            echo "ci-success: expected 5 required results, got $#" >&2
             exit 1
           }
           failed=0
