@@ -25,6 +25,13 @@ project.
   at a recorded `sha256`), not by a mutable tag.
 - GitHub Actions and the lint/scan containers used in CI are pinned to commit
   SHAs or image digests, and checkouts use `persist-credentials: false`.
+- Publishing installs Trivy `v0.76.2` through a commit-pinned setup action and
+  verifies the installed version and linux/amd64 binary checksum. Live scans use
+  Trivy's remote image source against the exact pushed `repository@sha256:...`
+  digest. A missing scanner, execution/schema error, unknown severity, or
+  HIGH/CRITICAL finding blocks mutable alias promotion. Unfixed findings and
+  local Trivy ignore/config files cannot silently weaken the gate;
+  MEDIUM/LOW/UNKNOWN findings remain visible in the per-matrix reports.
 - Renovate's Postfix bump task verifies the new tarball's signature and pinned
   signer and computes its SHA-256 before writing the manifest; a failed
   verification leaves the manifest unchanged. Only the exact updater command is

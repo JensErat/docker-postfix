@@ -63,7 +63,11 @@ Optional inputs:
 | `STOP_DELIVERY_TIMEOUT` | `tests/e2e.sh` | overall shutdown lifecycle deadline; Docker gets five seconds less (default 30) |
 | `TLS_SMTP_PORT` / `TLS_ENCRYPT_PORT` | `tests/e2e-tls.sh` | host ports for TLS tests (defaults 2546 / 2547) |
 | `IMAGE` | `scripts/scan.sh` | default scan target when no argument is given |
-| `SCAN_OUTPUT_DIR` | `scripts/scan.sh` | where SBOM and scan JSON are written |
+| `SCAN_OUTPUT_DIR` | `scripts/scan.sh` | where SBOM, vulnerability JSON, logs, and metadata are written |
+| `SCAN_IMAGE_SOURCE` | `scripts/scan.sh` | Trivy source: `docker` (default) or `remote`; remote requires a digest reference |
+| `SCAN_REQUIRE_DIGEST` | `scripts/scan.sh` | set to `true` to reject anything except `repository@sha256:<64 hex>` |
+| `TRIVY_VERSION` | `scripts/scan.py` | optional exact scanner version, with or without a leading `v` |
+| `TRIVY_SHA256` | `scripts/scan.py` | optional exact SHA-256 of the scanner binary |
 
 All temporary directories live under `/tmp` (or `/tmp/opencode` for the
 per-version wrapper) and are removed on exit. Certificates and private keys are
@@ -168,14 +172,24 @@ slow start nor a failed stop can hang the harness.
 
 `scripts/scan.sh`:
 
-- generates an SBOM with `syft`, `trivy` or `docker sbom` (whichever is
-  available), validates that it is non-empty JSON with an SPDX or CycloneDX
-  schema, and reports the format;
-- scans with `trivy` or `grype` if present and counts findings with severity
-  `CRITICAL`;
-- exits non-zero **only** for critical findings;
-- prints a clear skip message and exits 0 when no tool is installed. Neither
-  Trivy nor Syft is assumed to be present.
+- requires Trivy and fails closed when it is missing or its version/checksum
+  does not match `TRIVY_VERSION`/`TRIVY_SHA256` (when set);
+- generates an SPDX JSON SBOM and validates its schema and JSON structure;
+- scans with vulnerability scanning only, includes every severity and unfixed
+  findings, and disables local Trivy config/ignore files;
+- validates the Trivy JSON schema and fails on malformed results or unknown
+  severities instead of treating them as zero findings;
+- fails on HIGH and CRITICAL findings; MEDIUM, LOW, and UNKNOWN are reported but
+  non-blocking;
+- writes `result.txt` and `scan-metadata.json`, including the exact image
+  reference, scanner version, policy, counts, and pass/block/error status;
+- accepts `SCAN_IMAGE_SOURCE=remote` with `SCAN_REQUIRE_DIGEST=true` for the
+  publishing gate, and defaults to the local Docker daemon for `make scan`.
+
+`python3 scripts/scan.py --self-test` runs fixture-based tests for success,
+missing scanners, version/checksum mismatch, execution errors, malformed output,
+digest binding, dry-run source selection, SBOM schemas, and severity policy. It is part
+of `make check` and does not require Trivy or network access.
 
 ## Hardening observations
 
@@ -222,6 +236,7 @@ this test does not depend on it being present.
 
 ## Deferred follow-ups
 
-- Issue #14 covers making `scripts/scan.sh` fail closed on scanner errors;
-  that script is unchanged here. Issue #20 also contains non-test follow-ups
-  outside this harness; its test-related items are covered by this suite.
+- Scanner fail-closed behavior is implemented in `scripts/scan.sh` and
+  `scripts/scan.py`; see `make scan` and `make test`. Issue #20 also contains
+  non-test follow-ups outside this harness; its test-related items are covered
+  by this suite.
