@@ -375,6 +375,7 @@ jobs:
         env:
           IMAGE_REF: ${{ steps.candidate.outputs.ref }}
           SCAN_OUTPUT_DIR: ${{ runner.temp }}/scan
+          TRIVY_CACHE_DIR: ${{ runner.temp }}/trivy-cache
           SCAN_IMAGE_SOURCE: ${{ needs.prepare.outputs.dry_run == 'true' && 'docker' || 'remote' }}
           SCAN_REQUIRE_DIGEST: ${{ needs.prepare.outputs.dry_run != 'true' }}
         run: scripts/scan.sh "$IMAGE_REF"

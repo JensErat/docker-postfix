@@ -278,9 +278,10 @@ source is unchanged and no shim ships in either runtime image.
   triggers only on `main`, a daily schedule, or manual dispatch. Each build job
   pushes one immutable run-scoped tag. Pinned Trivy then scans that exact
   `repository@sha256:...` reference from the registry; live scans never fall back
-  to a local image. Missing scanners, scanner errors, malformed reports, unknown
-  severities, and HIGH or CRITICAL findings fail the matrix job. MEDIUM, LOW, and
-  UNKNOWN findings are reported but do not block, and unfixed findings are not
+  to a local image. Missing scanners, scanner errors, malformed reports, report
+  target/digest mismatches, missing database metadata, unknown severities, and
+  HIGH or CRITICAL findings fail the matrix job. MEDIUM, LOW, and UNKNOWN
+  findings are reported but do not block, and unfixed findings are not
   excluded. `promote-tags.py` moves aliases only after every matrix scan/test job
   and the attestation job succeed. A dry-run dispatch scans the exact local build
   without GHCR credentials or registry writes. Do not assume a registry alias
@@ -295,7 +296,8 @@ with `docker buildx imagetools inspect <reference>`), record it alongside the
 Postfix version, and deploy that exact reference. Each publish matrix entry
 uploads `scan-<matrix-key>-a<attempt>` containing `sbom.json`, `vuln.json`,
 `result.txt`, scanner logs, and `scan-metadata.json`. The metadata records the
-exact image reference, scanner version, severity policy, counts, and gate status;
+exact image reference, verified report target, scanner version, vulnerability
+DB update/download timestamps and age, severity policy, counts, and gate status;
 artifacts are retained for 90 days. Treat these artifacts as part of the release
 record and archive them with the digest if longer retention is required.
 

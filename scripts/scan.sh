@@ -5,8 +5,8 @@
 #
 # Usage: scripts/scan.sh [image-ref]
 # Environment: IMAGE, SCAN_OUTPUT_DIR, SCAN_IMAGE_SOURCE (docker|remote),
-# SCAN_REQUIRE_DIGEST (true|false), TRIVY_VERSION and TRIVY_SHA256 (optional
-# exact version and binary checksum).
+# SCAN_REQUIRE_DIGEST (true|false), TRIVY_VERSION, TRIVY_SHA256 and
+# TRIVY_CACHE_DIR (optional exact version, binary checksum and cache path).
 set -eu
 
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
