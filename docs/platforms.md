@@ -119,7 +119,7 @@ the following:
 | --- | --- |
 | #4 — stable publishing | Prove immutable digest-first GHCR publication, attestations, and full-matrix failure handling in the live release path. |
 | #19 — promotion safety | Prevent backward alias movement and provide an explicit, guarded rollback mode. |
-| #14 — fail-closed scanning | Scan the exact pushed digest with a pinned scanner; fail on missing tools, malformed output, and policy violations. |
+| #14 — report-only scanning | Scan the exact pushed digest with a pinned scanner; fail on missing tools, malformed output, and scanner-quality violations; retain CVE findings in artifacts without blocking. |
 | Native arm64 validation | Run the manual workflow successfully for every supported standard and dev image, including E2E, TLS, SBOM, and vulnerability policy. |
 
 Only after both architectures pass build, E2E, SBOM, and vulnerability checks

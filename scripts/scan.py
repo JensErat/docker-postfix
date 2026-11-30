@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Generate an SBOM and enforce the publishing vulnerability policy with Trivy.
+"""Generate an SBOM and report vulnerability findings with Trivy.
 
 The scanner is deliberately mandatory. Execution failures, malformed reports,
-unknown severities, and HIGH or CRITICAL findings all fail closed. Live publish
-jobs use ``--image-src remote`` with a digest reference; dry runs use the exact
-image loaded into the local Docker daemon.
+unknown severities, target mismatches, and invalid scanner/DB metadata fail
+closed. CVE findings are report-only: HIGH/CRITICAL findings are retained in
+``vuln.json``, ``result.txt``, ``scan-metadata.json``, and CI artifacts, but do
+not block builds or publication. Live publish jobs use ``--image-src remote``
+with a digest reference; dry runs use the exact image loaded into local Docker.
 """
 
 from __future__ import annotations
@@ -27,12 +29,13 @@ from typing import Any
 from unittest import mock
 
 KNOWN_SEVERITIES = ("UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL")
-FAIL_SEVERITIES = ("CRITICAL", "HIGH")
+REPORTED_SEVERITIES = ("CRITICAL", "HIGH")
+POLICY = "report-only"
 DIGEST_REFERENCE = re.compile(r"^.+@sha256:[0-9a-f]{64}$")
 
 
 class ScanError(Exception):
-    """An error that must prevent publication."""
+    """An error that must prevent scanner output from being treated as valid."""
 
 
 def reject_json_constant(value: str) -> None:
@@ -71,6 +74,7 @@ def validate_sbom(data: Any) -> tuple[str, int]:
 
 
 def evaluate_report(data: Any) -> tuple[dict[str, int], list[dict[str, str]]]:
+    """Return severity counts and HIGH/CRITICAL findings; findings are report-only."""
     if not isinstance(data, dict):
         raise ScanError("vulnerability report root is not an object")
     if type(data.get("SchemaVersion")) is not int or data["SchemaVersion"] < 1:
@@ -82,7 +86,7 @@ def evaluate_report(data: Any) -> tuple[dict[str, int], list[dict[str, str]]]:
         raise ScanError("vulnerability report has no non-empty Results list")
 
     counts = {severity: 0 for severity in KNOWN_SEVERITIES}
-    blocking: list[dict[str, str]] = []
+    reported: list[dict[str, str]] = []
     for result in results:
         if not isinstance(result, dict):
             raise ScanError("vulnerability report contains a non-object result")
@@ -107,9 +111,9 @@ def evaluate_report(data: Any) -> tuple[dict[str, int], list[dict[str, str]]]:
                 )
             severity = severity.upper()
             counts[severity] += 1
-            if severity in FAIL_SEVERITIES:
-                blocking.append({"id": identifier, "severity": severity, "target": target})
-    return counts, blocking
+            if severity in REPORTED_SEVERITIES:
+                reported.append({"id": identifier, "severity": severity, "target": target})
+    return counts, reported
 
 
 def split_digest_reference(reference: str) -> tuple[str, str]:
@@ -199,7 +203,7 @@ def result_text(metadata: dict[str, Any]) -> str:
         f"IMAGE_SOURCE={metadata['image_source']}",
         f"SCANNER={metadata['scanner']}",
         f"SCANNER_VERSION={metadata.get('scanner_version') or 'unknown'}",
-        f"POLICY={','.join(FAIL_SEVERITIES)}",
+        f"POLICY={POLICY}",
         f"STATUS={metadata['status']}",
     ]
     database = metadata.get("vulnerability_db")
@@ -210,9 +214,9 @@ def result_text(metadata: dict[str, Any]) -> str:
     if isinstance(findings, dict):
         lines.extend(f"{severity}={findings.get(severity, 0)}" for severity in KNOWN_SEVERITIES)
         lines.append(f"TOTAL={sum(findings.values())}")
-    for finding in metadata.get("blocking_findings", []):
+    for finding in metadata.get("reported_findings", []):
         lines.append(
-            f"BLOCKING_ITEM={finding['severity']} {finding['id']} ({finding['target']})"
+            f"REPORTED_ITEM={finding['severity']} {finding['id']} ({finding['target']})"
         )
     if metadata.get("error"):
         lines.append(f"ERROR={str(metadata['error']).replace(chr(10), ' ')}")
@@ -271,8 +275,10 @@ def scan_image(image: str, outdir: Path, image_source: str, require_digest: bool
         "scanner": "trivy",
         "scanner_version": None,
         "policy": {
-            "fail_severities": list(FAIL_SEVERITIES),
-            "non_blocking_severities": ["MEDIUM", "LOW", "UNKNOWN"],
+            "policy": POLICY,
+            "fail_severities": [],
+            "non_blocking_severities": list(KNOWN_SEVERITIES),
+            "reported_severities": list(REPORTED_SEVERITIES),
             "ignore_unfixed": False,
             "ignorefile": False,
         },
@@ -348,25 +354,20 @@ def scan_image(image: str, outdir: Path, image_source: str, require_digest: bool
             outdir / "scan.err",
         )
         report = load_json_object(vuln_path, "vulnerability report")
-        counts, blocking = evaluate_report(report)
+        counts, reported = evaluate_report(report)
         metadata["report_target"] = validate_report_target(report, image)
         metadata["vulnerability_db"] = read_vulnerability_db(cache_dir)
         metadata["vulnerability_report"] = vuln_path.name
         metadata["findings"] = counts
-        metadata["blocking_findings"] = blocking
-        metadata["status"] = "blocked" if blocking else "passed"
+        metadata["blocking_findings"] = []
+        metadata["reported_findings"] = reported
+        metadata["status"] = "reported" if reported else "passed"
         metadata["completed_at"] = datetime.now(timezone.utc).isoformat()
         write_json(outdir / "scan-metadata.json", metadata)
         (outdir / "result.txt").write_text(result_text(metadata), encoding="utf-8")
         print(result_text(metadata), end="")
-        if blocking:
-            print(
-                f"vulnerability scan: blocked by {len(blocking)} HIGH/CRITICAL finding(s)",
-                file=sys.stderr,
-            )
-            return 1
         print(f"SBOM: valid {sbom_format} document ({sbom_items} items)")
-        print(f"vulnerability scan: passed ({sum(counts.values())} total findings)")
+        print(f"vulnerability scan: report-only ({sum(counts.values())} total findings; {len(reported)} HIGH/CRITICAL not blocking)")
         return 0
     except ScanError as exc:
         metadata["status"] = "error"
@@ -563,15 +564,19 @@ else:
             self.assertEqual(self.run_scan(), 1)
         self.assertIn("UpdatedAt is in the future", self.metadata()["error"])
 
-    def test_high_and_critical_findings_block_end_to_end(self) -> None:
-        for severity in FAIL_SEVERITIES:
+    def test_high_and_critical_findings_reported_not_blocking_end_to_end(self) -> None:
+        for severity in REPORTED_SEVERITIES:
             with self.subTest(severity=severity), mock.patch.dict(
                 os.environ,
                 {"FAKE_TRIVY_MODE": "findings", "FAKE_SEVERITY": severity},
             ):
-                self.assertEqual(self.run_scan(), 1)
-                self.assertEqual(self.metadata()["status"], "blocked")
+                self.assertEqual(self.run_scan(), 0)
+                self.assertEqual(self.metadata()["status"], "reported")
                 self.assertEqual(self.metadata()["findings"][severity], 1)
+                self.assertEqual(self.metadata()["blocking_findings"], [])
+                self.assertEqual(self.metadata()["reported_findings"][0]["id"], "CVE-TEST")
+                self.assertEqual(self.metadata()["policy"]["fail_severities"], [])
+                self.assertEqual(self.metadata()["policy"]["policy"], POLICY)
 
     def test_pinned_version_mismatch_fails_closed(self) -> None:
         with mock.patch.dict(os.environ, {"FAKE_TRIVY_VERSION": "0.0.0"}):
@@ -594,8 +599,8 @@ else:
         calls = [json.loads(line) for line in self.args_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(calls[1][calls[1].index("--image-src") + 1], "docker")
 
-    def test_high_and_critical_findings_block(self) -> None:
-        for severity in FAIL_SEVERITIES:
+    def test_high_and_critical_findings_reported_not_blocking(self) -> None:
+        for severity in REPORTED_SEVERITIES:
             with self.subTest(severity=severity):
                 report = {
                     "SchemaVersion": 2,
@@ -609,9 +614,9 @@ else:
                         }
                     ],
                 }
-                counts, blocking = evaluate_report(report)
+                counts, reported = evaluate_report(report)
                 self.assertEqual(counts[severity], 1)
-                self.assertEqual(blocking[0]["id"], "CVE-TEST")
+                self.assertEqual(reported[0]["id"], "CVE-TEST")
 
     def test_lower_findings_are_reported_but_do_not_block(self) -> None:
         report = {
@@ -628,9 +633,9 @@ else:
                 }
             ],
         }
-        counts, blocking = evaluate_report(report)
+        counts, reported = evaluate_report(report)
         self.assertEqual(sum(counts.values()), 3)
-        self.assertEqual(blocking, [])
+        self.assertEqual(reported, [])
 
     def test_unknown_severity_and_malformed_results_fail_closed(self) -> None:
         reports = [

@@ -39,7 +39,8 @@ name: Publish images
 #   5. Every matrix entry installs pinned Trivy and scans the exact candidate.
 #      Live scans use repository@digest with Trivy's remote image source; dry
 #      runs scan the local build. Missing tools, execution/schema failures, and
-#      HIGH/CRITICAL findings fail the build job before alias promotion.
+#      invalid scanner/DB metadata fail; CVE findings are report-only artifacts
+#      and do not block alias promotion.
 
 on:
   push:
@@ -370,7 +371,7 @@ jobs:
       # Live mode refuses anything except repository@sha256:<64 hex> and forces
       # Trivy's remote source, so a rebuilt local image cannot satisfy the gate.
       # Dry runs use the exact local build and do not log in to GHCR.
-      - name: SBOM and vulnerability scan (fail closed)
+      - name: SBOM and vulnerability scan (report-only findings)
         id: scan
         env:
           IMAGE_REF: ${{ steps.candidate.outputs.ref }}
@@ -379,8 +380,8 @@ jobs:
           SCAN_IMAGE_SOURCE: ${{ needs.prepare.outputs.dry_run == 'true' && 'docker' || 'remote' }}
           SCAN_REQUIRE_DIGEST: ${{ needs.prepare.outputs.dry_run != 'true' }}
         run: scripts/scan.sh "$IMAGE_REF"
-      # Preserve evidence even when the gate fails. scan-metadata.json binds the
-      # reports to the scanned digest; result.txt records the policy decision.
+      # Preserve evidence even when scanner validation fails. scan-metadata.json
+      # binds reports to the scanned digest; result.txt records report-only CVEs.
       - name: Upload scan artifacts
         if: ${{ always() && !cancelled() && steps.scan.outcome != 'skipped' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

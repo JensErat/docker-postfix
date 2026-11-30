@@ -1,7 +1,7 @@
 #!/bin/sh
-# Generate/validate an SBOM and enforce the vulnerability policy with Trivy.
-# Missing scanners, execution errors, malformed output, and HIGH/CRITICAL
-# findings all fail closed. See scripts/scan.py for the report validator.
+# Generate/validate an SBOM and report vulnerabilities with Trivy.
+# Missing scanners, execution errors, malformed output, target mismatches, and
+# invalid scanner/DB metadata fail closed. CVE findings are report-only.
 #
 # Usage: scripts/scan.sh [image-ref]
 # Environment: IMAGE, SCAN_OUTPUT_DIR, SCAN_IMAGE_SOURCE (docker|remote),

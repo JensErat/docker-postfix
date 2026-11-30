@@ -210,7 +210,7 @@ make build       # standard image for the newest supported release
 make e2e             # SMTP end-to-end test of $(IMAGE)
 make e2e-cancellation # INT/TERM cleanup proof against $(IMAGE)
 make e2e-tls         # STARTTLS and mandatory-encryption tests
-make scan            # SBOM and vulnerability scan (HIGH/CRITICAL findings fail)
+make scan            # SBOM and vulnerability scan (CVE findings report-only)
 make test            # check + build + e2e + cancellation + e2e-tls + scan
 
 make build-all   # every supported release in standard and dev flavors
@@ -249,11 +249,10 @@ source is unchanged and no shim ships in either runtime image.
   standard and dev build matrices. The reusable build job maps `standard` to the
   `runtime` Docker target and `dev` to the `dev` target. It uses no secrets, so
   fork PRs run the full suite. A single `ci-success` job aggregates all five
-  required job results. The golden-path `make test` includes the same
-  fail-closed HIGH/CRITICAL policy as publishing; there is no CI-only exception.
-  When the scan blocks, the job uploads `pr-scan-a<attempt>` evidence for 7 days
-  and writes the policy result to the job summary, but the check remains red
-  until the findings are remediated.
+  required job results. The golden-path `make test` includes report-only
+  vulnerability scanning. CVE findings do not block `ci-success`; scanner-quality
+  failures still fail. The job uploads `pr-scan-a<attempt>` evidence for 7 days
+  and writes the report to the job summary.
 - **Native arm64 validation** is manual-only in
   `.github/workflows/arm64.yml`. It builds both flavors for every supported
   release on `ubuntu-24.04-arm`, runs E2E and TLS tests, and collects advisory
@@ -279,11 +278,11 @@ source is unchanged and no shim ships in either runtime image.
   pushes one immutable run-scoped tag. Pinned Trivy then scans that exact
   `repository@sha256:...` reference from the registry; live scans never fall back
   to a local image. Missing scanners, scanner errors, malformed reports, report
-  target/digest mismatches, missing database metadata, unknown severities, and
-  HIGH or CRITICAL findings fail the matrix job. MEDIUM, LOW, and UNKNOWN
-  findings are reported but do not block, and unfixed findings are not
-  excluded. `promote-tags.py` moves aliases only after every matrix scan/test job
-  and the attestation job succeed. A dry-run dispatch scans the exact local build
+  target/digest mismatches, missing database metadata, and unknown severities
+  fail the matrix job. CVE findings (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, and
+  `UNKNOWN`) are report-only; unfixed findings are not excluded. `promote-tags.py`
+  moves aliases only after every matrix scan/test job and the attestation job
+  succeed. A dry-run dispatch scans the exact local build
   without GHCR credentials or registry writes. Do not assume a registry alias
   exists until the workflow has run successfully on `main`.
 
