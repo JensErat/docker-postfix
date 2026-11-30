@@ -26,17 +26,34 @@ cleanup() {
     rm -rf "$tmp"
 }
 
+signal_child() {
+    child=$1
+    if [ "$child_group" = true ]; then
+        kill -"$signal" "-$child" >/dev/null 2>&1 || \
+            kill -"$signal" "$child" >/dev/null 2>&1 || true
+    else
+        kill -"$signal" "$child" >/dev/null 2>&1 || true
+    fi
+}
+
 forward_signal() {
     signal=$1
     status=$2
     trap '' INT TERM
     if [ -n "$child_pid" ]; then
-        if [ "$child_group" = true ]; then
-            kill -"$signal" "-$child_pid" >/dev/null 2>&1 || true
-        else
-            kill -"$signal" "$child_pid" >/dev/null 2>&1 || true
-        fi
+        signal_child "$child_pid"
         wait "$child_pid" 2>/dev/null || true
+    else
+        # A signal can arrive after the asynchronous launch but before $! is
+        # assigned. `jobs -p` must run in this shell (command substitution loses
+        # the job table in dash), so capture it through redirection and sweep
+        # every launched child/group before exiting.
+        jobs -p > "$tmp/signal-jobs" || true
+        while IFS= read -r job_pid; do
+            [ -n "$job_pid" ] || continue
+            signal_child "$job_pid"
+        done < "$tmp/signal-jobs"
+        wait 2>/dev/null || true
     fi
     exit "$status"
 }

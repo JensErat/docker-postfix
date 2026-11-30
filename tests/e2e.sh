@@ -85,6 +85,7 @@ import time
 
 container, expected_token, timeout = sys.argv[1], sys.argv[2], float(sys.argv[3])
 probe = r'''
+import ipaddress
 import json
 import os
 import pathlib
@@ -92,6 +93,12 @@ import socket
 import sys
 
 ready = json.loads(pathlib.Path("/messages/ready.json").read_text(encoding="utf-8"))
+try:
+    host = ipaddress.ip_address(ready["host"])
+except (TypeError, ValueError):
+    raise SystemExit("sink readiness host is not a numeric interface address: %r" % ready["host"])
+if host.is_loopback or host.is_unspecified:
+    raise SystemExit("sink readiness host is loopback/unspecified: %s" % host)
 pid = ready["pid"]
 if pid != 1:
     raise SystemExit("sink readiness PID is not container PID 1: %r" % pid)
@@ -105,7 +112,7 @@ if start_time != ready["start_time"]:
     raise SystemExit("sink readiness PID was reused")
 if ready["banner_token"] != sys.argv[1]:
     raise SystemExit("sink readiness banner token mismatch")
-with socket.create_connection((ready["host"], ready["port"]), timeout=1) as sock:
+with socket.create_connection((str(host), ready["port"]), timeout=1) as sock:
     with sock.makefile("rb") as stream:
         banner = stream.readline(256)
 expected = ("220 e2e-sink %s ESMTP\r\n" % sys.argv[1]).encode("ascii")

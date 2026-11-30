@@ -9,10 +9,13 @@ Supported upstream branches are defined in `versions/postfix.json`. Do not add o
 ## Golden path
 
 ```sh
-make check    # manifest, tag, shell, and Python validation
-make build    # build the current standard image
-make e2e      # run the isolated SMTP end-to-end test
-make test     # all of the above
+make check           # manifest, tag, shell, and Python validation
+make build           # build the current standard image
+make e2e             # run the isolated SMTP end-to-end test
+make e2e-cancellation # prove INT/TERM cleanup against the built image
+make e2e-tls         # run STARTTLS and mandatory-encryption tests
+make scan            # run the SBOM and vulnerability scan
+make test            # all of the above, serially
 ```
 
 Use `docker buildx` for publishing work. Use plain `make build` for local iteration.
@@ -40,7 +43,7 @@ Do not change these interfaces without updating tests and documentation:
 - `python3 scripts/tags.py --version ... --flavor ... --branch ... --run-number ... --run-attempt ... [--mode build|all]`
 - `tests/e2e.sh <image-ref>`
 - Docker build arguments `BASE_IMAGE`, `POSTFIX_VERSION`, and `POSTFIX_SHA256`
-- Make targets `check`, `build`, `e2e`, and `test`
+- Make targets `check`, `build`, `e2e`, `e2e-cancellation`, `e2e-tls`, `scan`, and `test`
 
 ## Change rules
 
