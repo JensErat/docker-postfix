@@ -19,15 +19,16 @@ RUN_ATTEMPT ?= 1
 # in shell output, which would merge every release into a single line.
 MATRIX_CMD = $(MANIFEST) list-supported | python3 -c 'import json,sys; print("\n".join("{} {} {}".format(r["version"], r["branch"], r["sha256"]) for r in json.load(sys.stdin)))'
 
-.PHONY: all check build e2e e2e-tls scan test build-all e2e-all clean
+.PHONY: all check build e2e e2e-cancellation e2e-tls scan test build-all e2e-all clean
 
-# test has explicit prerequisites; do not let `make -j` race E2E ahead of build.
+# test has explicit prerequisites; do not let `make -j` race E2E ahead of build
+# or run the Docker-based phases concurrently.
 .NOTPARALLEL: test
 
 all: check build
 
 check:
-	python3 -m py_compile scripts/manifest.py scripts/tags.py scripts/check-upstream.py scripts/check-license.py tests/smtp_sink.py .github/scripts/matrix.py .github/scripts/check-pr-title.py .github/scripts/publish-matrix.py .github/scripts/promote-tags.py .github/scripts/check-publish-workflow.py
+	python3 -m py_compile scripts/manifest.py scripts/tags.py scripts/check-upstream.py scripts/check-license.py tests/smtp_sink.py tests/e2e-cancellation.py .github/scripts/matrix.py .github/scripts/check-pr-title.py .github/scripts/publish-matrix.py .github/scripts/promote-tags.py .github/scripts/check-publish-workflow.py
 	python3 scripts/manifest.py check
 	python3 scripts/manifest.py self-test
 	python3 scripts/check-license.py
@@ -63,13 +64,16 @@ build:
 e2e:
 	tests/e2e.sh "$(IMAGE)"
 
+e2e-cancellation:
+	tests/e2e-cancellation.py "$(IMAGE)"
+
 e2e-tls:
 	tests/e2e-tls.sh "$(IMAGE)"
 
 scan:
 	scripts/scan.sh "$(IMAGE)"
 
-test: check build e2e e2e-tls scan
+test: check build e2e e2e-cancellation e2e-tls scan
 
 # Build every supported release in both flavors. Tags come from tags.py and
 # stay SemVer-compatible; no mutable or branch-level dev aliases are added.
