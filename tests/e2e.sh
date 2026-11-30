@@ -501,7 +501,10 @@ stop_during_delivery() {
     chmod 0777 "$stop_delivery_dir/control"
     make_config "$stop_delivery_dir/config"
     cp config/master.cf "$stop_delivery_dir/config/master.cf"
-    sed -i "s|^relayhost = .*|relayhost = [host.docker.internal]:$stop_delivery_sink_port|" "$stop_delivery_dir/config/main.cf"
+    cat >> "$stop_delivery_dir/config/main.cf" <<EOF
+
+relayhost = [host.docker.internal]:$stop_delivery_sink_port
+EOF
 
     # Two real Postfix children deliberately ignore TERM, making premature
     # namespace teardown deterministic. After release, the fixture derives its
@@ -655,6 +658,7 @@ PY_WAIT_STOP_DELIVERY
 
     docker run --detach \
         --name "$container" \
+        --network "$network" \
         --publish "127.0.0.1:$stop_delivery_smtp_port:25" \
         --add-host host.docker.internal:host-gateway \
         --volume "$stop_delivery_dir/config/main.cf:/etc/postfix/main.cf:ro" \
