@@ -249,7 +249,11 @@ source is unchanged and no shim ships in either runtime image.
   standard and dev build matrices. The reusable build job maps `standard` to the
   `runtime` Docker target and `dev` to the `dev` target. It uses no secrets, so
   fork PRs run the full suite. A single `ci-success` job aggregates all five
-  required job results.
+  required job results. The golden-path `make test` includes the same
+  fail-closed HIGH/CRITICAL policy as publishing; there is no CI-only exception.
+  When the scan blocks, the job uploads `pr-scan-a<attempt>` evidence for 7 days
+  and writes the policy result to the job summary, but the check remains red
+  until the findings are remediated.
 - **Native arm64 validation** is manual-only in
   `.github/workflows/arm64.yml`. It builds both flavors for every supported
   release on `ubuntu-24.04-arm`, runs E2E and TLS tests, and collects advisory
