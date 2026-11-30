@@ -195,8 +195,9 @@ reload it with `docker exec postfix postfix reload`.
 
 ## Local build and test
 
-Requirements: Docker with BuildKit, `make`, Python 3, and `sh`. Scanner tools
-(`syft`, `trivy`, `grype`) are optional; scanning skips cleanly when absent.
+Requirements: Docker with BuildKit, `make`, Python 3, and `sh`. The no-token
+updater test also needs GnuPG (`gpg` and `gpgconf`). Scanner tools (`syft`,
+`trivy`, `grype`) are optional; scanning skips cleanly when absent.
 
 ```sh
 make check       # manifest, tag, shell, and Python validation
@@ -209,6 +210,8 @@ make test            # check + build + e2e + cancellation + e2e-tls + scan
 
 make build-all   # every supported release in standard and dev flavors
 make e2e-all     # E2E test of each standard matrix image
+
+sh tests/verify-postfix-upgrade.sh  # no-token GPG/checksum fail-closed tests
 ```
 
 `RUN_NUMBER` and `RUN_ATTEMPT` (both default to `1`) feed the tag generator for
@@ -227,19 +230,24 @@ source is unchanged and no shim ships in either runtime image.
 
 - **PR CI** runs a Conventional Commit title check, static checks (`make check`,
   actionlint, shellcheck, hadolint), `make test`, and the manifest-derived build
-  matrix. It uses no secrets, so fork PRs run the full suite. A single
-  `ci-success` job aggregates results for the required check.
+  matrix. The reusable build job maps `standard` to the `runtime` Docker target
+  and `dev` to the `dev` target. It uses no secrets, so fork PRs run the full
+  suite. A single `ci-success` job aggregates results for the required check.
 - **Upstream audit** runs daily, read-only, and alerts when a supported branch
   disappears from upstream's stable/supported sections. It never edits the
   manifest.
 - **Renovate** is configured for patch/digest updates, pinned base images and
   GitHub Actions, and Postfix version bumps. A custom manager changes only the
   `version` field; `postUpgradeTasks` verifies the new tarball's GPG signature
-  and computes the SHA-256 before writing it. Adding a new branch is blocked by
-  an explicit fail-closed rule. The scheduled workflow always passes
-  `--dry-run=full`: no PRs are created or automerged today. Enabling live
-  Renovate and its dormant automerge rules is a separate decision requiring
-  branch protection with `ci-success` required.
+  and pinned signer before computing and writing the SHA-256. The runner allows
+  only the exact updater command. Adding a new branch is blocked by an explicit
+  fail-closed rule. The scheduled workflow always passes `--dry-run=full`: no PRs
+  are created or automerged today. Its App token requests only read access to
+  Contents, Issues, Pull requests, and Checks. See
+  [Renovate operations](docs/renovate.md) for required external App permissions,
+  the command allowlist, and local validation. Enabling live Renovate and its
+  dormant automerge rules is a separate decision requiring branch protection
+  with `ci-success` required.
 - **Publishing to GHCR** is implemented in `.github/workflows/publish.yml` but
   triggers only on `main`, a daily schedule, or manual dispatch. Each build job
   pushes one immutable run-scoped tag; `promote-tags.py` moves aliases only after

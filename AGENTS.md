@@ -27,7 +27,10 @@ Use `docker buildx` for publishing work. Use plain `make build` for local iterat
 - `keys/wietse.gpg` — pinned upstream signing key
 - `scripts/manifest.py` — manifest reader/validator and build-matrix source
 - `scripts/tags.py` — SemVer-compatible tag generator
-- `scripts/fetch-postfix.sh` — signed source downloader
+- `scripts/fetch-postfix.sh` — HTTPS-only signed source downloader
+- `.github/scripts/verify-postfix-upgrade.sh` — Renovate checksum updater
+- `tests/verify-postfix-upgrade.sh` — no-token GPG/checksum fail-closed test
+- `docs/renovate.md` — Renovate permissions, allowlist, and external setup
 - `scripts/docker-entrypoint.sh` — foreground runtime entrypoint
 - `config/` — Postfix configuration mounted into the image
 - `tests/` — end-to-end harness and SMTP sink
@@ -42,6 +45,7 @@ Do not change these interfaces without updating tests and documentation:
 - `python3 scripts/manifest.py latest-sha256`
 - `python3 scripts/tags.py --version ... --flavor ... --branch ... --run-number ... --run-attempt ... [--mode build|all]`
 - `tests/e2e.sh <image-ref>`
+- `sh tests/verify-postfix-upgrade.sh` (no token or network required)
 - Docker build arguments `BASE_IMAGE`, `POSTFIX_VERSION`, and `POSTFIX_SHA256`
 - Make targets `check`, `build`, `e2e`, `e2e-cancellation`, `e2e-tls`, `scan`, and `test`
 
@@ -50,7 +54,12 @@ Do not change these interfaces without updating tests and documentation:
 - Use Conventional Commits, for example `feat(build): add Postfix 3.10` or `fix(runtime): preserve queue permissions`.
 - Keep one owner per write-critical file. Do not concurrently edit `Dockerfile`, `Makefile`, or workflow files in different agents.
 - Update source versions through `versions/postfix.json`; never hand-edit checksums without verifying the upstream signature.
-- Keep GPG and SHA-256 verification fail-closed.
+- Keep GPG and SHA-256 verification fail-closed. Source downloads and redirects
+  must remain HTTPS-only; bind signature checks to the signer's `VALIDSIG`
+  fingerprint, not merely to a key present in the keyring.
+- Keep Renovate dry-run until live-update safety gates pass. Request explicit
+  least-privilege App token permissions and allow only the exact checksum
+  updater command; see `docs/renovate.md` for external setup.
 - Do not install a distro Postfix package. Build from upstream source.
 - Do not run Postfix as a non-root container user; the upstream master starts privileged and drops privileges for workers.
 - Do not use `--privileged`, host mounts, or the Docker socket.

@@ -29,21 +29,25 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
 cp "$keyring" "$work/keyring.gpg"
 
 curl --fail --silent --show-error --location --retry 3 \
+    --proto '=https' --proto-redir '=https' \
     --output "$work/postfix.tar.gz" \
     "$mirror/official/postfix-$version.tar.gz"
 curl --fail --silent --show-error --location --retry 3 \
+    --proto '=https' --proto-redir '=https' \
     --output "$work/postfix.tar.gz.gpg2" \
     "$mirror/official/postfix-$version.tar.gz.gpg2"
 
-if ! gpg --batch --no-default-keyring --keyring "$work/keyring.gpg" \
-    --verify "$work/postfix.tar.gz.gpg2" "$work/postfix.tar.gz" >/dev/null 2>&1; then
+# Bind the pinned fingerprint to VALIDSIG, not merely to a key present in the
+# keyring: a wrong signer must fail even when the expected key is also present.
+if ! status=$(gpg --batch --no-default-keyring --keyring "$work/keyring.gpg" \
+    --status-fd 1 --verify "$work/postfix.tar.gz.gpg2" "$work/postfix.tar.gz" 2>/dev/null); then
     echo "GPG signature verification failed for postfix-$version.tar.gz" >&2
     exit 1
 fi
-actual_fingerprint=$(gpg --batch --no-default-keyring --keyring "$work/keyring.gpg" \
-    --with-colons --fingerprint | awk -F: '$1 == "fpr" { print $10; exit }')
+actual_fingerprint=$(printf '%s\n' "$status" | \
+    awk '$1 == "[GNUPG:]" && $2 == "VALIDSIG" { print $3; exit }')
 if [ "$actual_fingerprint" != "$fingerprint" ]; then
-    echo "unexpected upstream signing key: $actual_fingerprint" >&2
+    echo "unexpected upstream signer: $actual_fingerprint" >&2
     exit 1
 fi
 

@@ -15,20 +15,24 @@ project.
 - Images are built only from upstream Postfix source tarballs. No distro
   Postfix package is installed.
 - `scripts/fetch-postfix.sh` downloads the tarball and its detached `.gpg2`
-  signature over HTTPS, checks the SHA-256 recorded in
-  [`versions/postfix.json`](versions/postfix.json), and verifies the signature
-  with the pinned keyring [`keys/wietse.gpg`](keys/wietse.gpg). It also checks
-  that the key fingerprint is
-  `622C7C012254C186677469C50C0B590E80CA15A7`. A failed checksum, signature, or
-  fingerprint check aborts the build.
+  signature over HTTPS, refuses non-HTTPS redirects, checks the SHA-256 recorded
+  in [`versions/postfix.json`](versions/postfix.json), and verifies the signature
+  with the pinned keyring [`keys/wietse.gpg`](keys/wietse.gpg). It also binds
+  GnuPG's `VALIDSIG` signer to the fingerprint
+  `622C7C012254C186677469C50C0B590E80CA15A7`. A failed download, checksum,
+  signature, or fingerprint check aborts the build.
 - The base image is pinned by digest in the [`Makefile`](Makefile) (`debian:13-slim`
   at a recorded `sha256`), not by a mutable tag.
 - GitHub Actions and the lint/scan containers used in CI are pinned to commit
   SHAs or image digests, and checkouts use `persist-credentials: false`.
-- Renovate's Postfix bump task verifies the new tarball's signature and
-  fingerprint and computes its SHA-256 before writing the manifest; a failed
-  verification leaves the manifest unchanged. Renovate itself is currently
-  dry-run only, so no automated update is applied today.
+- Renovate's Postfix bump task verifies the new tarball's signature and pinned
+  signer and computes its SHA-256 before writing the manifest; a failed
+  verification leaves the manifest unchanged. Only the exact updater command is
+  allowed, and `tests/verify-postfix-upgrade.sh` exercises its success and
+  fail-closed paths without a token or network access. Renovate itself is
+  currently dry-run only, so no automated update is applied today. Its App token
+  permissions and required external setup are documented in
+  [Renovate operations](docs/renovate.md).
 - The Linux 6.x `uname` shim used for older branches exists only in the build
   stage; neither runtime image contains it or the source tree.
 

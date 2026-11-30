@@ -10,9 +10,11 @@ keyring=${POSTFIX_KEYRING:-/tmp/wietse.gpg}
 expected_fingerprint=${POSTFIX_FINGERPRINT:-622C7C012254C186677469C50C0B590E80CA15A7}
 
 curl --fail --silent --show-error --location --retry 3 \
+    --proto '=https' --proto-redir '=https' \
     --output "$destination" \
     "$mirror/official/postfix-$version.tar.gz"
 curl --fail --silent --show-error --location --retry 3 \
+    --proto '=https' --proto-redir '=https' \
     --output "$destination.gpg2" \
     "$mirror/official/postfix-$version.tar.gz.gpg2"
 
