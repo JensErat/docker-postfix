@@ -25,6 +25,8 @@ smtp_port=${SMTP_PORT:-2526}
 hard_smtp_port=${HARD_SMTP_PORT:-2536}
 persist_smtp_port=${PERSIST_SMTP_PORT:-2543}
 bad_smtp_port=${BAD_CONFIG_SMTP_PORT:-2548}
+stop_delivery_sink_port=${STOP_DELIVERY_SINK_PORT:-2549}
+stop_delivery_smtp_port=${STOP_DELIVERY_SMTP_PORT:-2550}
 
 # Minimal capability set determined empirically against this image (see
 # tests/README.md). Each was proven necessary: dropping any one prevents
@@ -66,6 +68,10 @@ cleanup() {
     fi
     if [ -n "${bad_container:-}" ]; then
         docker rm -f "$bad_container" >/dev/null 2>&1 || true
+    fi
+    if [ -n "${stop_delivery_sink_pid:-}" ]; then
+        kill "$stop_delivery_sink_pid" >/dev/null 2>&1 || true
+        wait "$stop_delivery_sink_pid" 2>/dev/null || true
     fi
     stop_sink
     docker network rm "$network" >/dev/null 2>&1 || true
@@ -488,6 +494,355 @@ relayhost = [smtp-sink]:2525
 EOF
 }
 
+stop_during_delivery() {
+    stop_delivery_dir=$work/stop-delivery
+    mkdir -p "$stop_delivery_dir/config" "$stop_delivery_dir/queue" \
+        "$stop_delivery_dir/data" "$stop_delivery_dir/control"
+    chmod 0777 "$stop_delivery_dir/control"
+    make_config "$stop_delivery_dir/config"
+    cp config/master.cf "$stop_delivery_dir/config/master.cf"
+    sed -i "s|^relayhost = .*|relayhost = [host.docker.internal]:$stop_delivery_sink_port|" "$stop_delivery_dir/config/main.cf"
+
+    # A real Postfix child that deliberately ignores TERM makes premature
+    # namespace teardown deterministic. It joins the master's process group,
+    # records any other live group members before exiting, and is released only
+    # after the test has observed the master stop while PID 1 remains alive.
+    cat > "$stop_delivery_dir/fixture.sh" <<'EOF_STOP_FIXTURE'
+#!/bin/sh
+set -eu
+umask 022
+queue=/var/spool/postfix
+control=/tmp/stop-delivery-control
+trap '' HUP INT QUIT TERM PIPE
+printf '%s\n' "$$" > "$queue/stop-delivery-fixture.pid"
+while [ ! -f "$control/fixture-release" ]; do
+    sleep 0.05
+done
+for stat in /proc/[0-9]*/stat; do
+    [ -r "$stat" ] || continue
+    read -r fixture_pid fixture_comm fixture_state fixture_ppid fixture_pgid _ < "$stat" || continue
+    [ "$fixture_pgid" = "$$" ] || continue
+    [ "$fixture_pid" = "$$" ] && continue
+    case "$fixture_state" in
+        Z|X) continue ;;
+    esac
+    printf '%s %s\n' "$fixture_pid" "$fixture_comm" >> "$queue/stop-delivery-orphans.txt"
+done
+: > "$queue/stop-delivery-fixture.done"
+EOF_STOP_FIXTURE
+    chmod 0755 "$stop_delivery_dir/fixture.sh"
+    cat >> "$stop_delivery_dir/config/master.cf" <<'EOF_STOP_MASTER'
+
+stop-delivery-fixture unix n n n 1 1 stop-delivery-fixture
+EOF_STOP_MASTER
+
+    docker run --rm \
+        --volume "$stop_delivery_dir/queue:/var/spool/postfix" \
+        --volume "$stop_delivery_dir/data:/var/lib/postfix" \
+        "$image" chown -R postfix:postfix /var/spool/postfix /var/lib/postfix >/dev/null
+    docker run --rm \
+        --volume "$stop_delivery_dir/config:/etc/postfix" \
+        "$image" chown root:root /etc/postfix/main.cf /etc/postfix/master.cf >/dev/null
+
+    # Hold the final SMTP response after the complete message has arrived. The
+    # marker proves delivery is in flight when Docker sends TERM; the release
+    # file lets the sink unblock after process-group behavior has been inspected.
+    python3 - "$stop_delivery_sink_port" "$stop_delivery_dir" \
+        "${STOP_DELIVERY_SINK_HOLD_TIMEOUT:-60}" \
+        >"$stop_delivery_dir/sink.log" 2>&1 <<'PY_STOP_SINK' &
+import pathlib
+import socketserver
+import sys
+import time
+
+port = int(sys.argv[1])
+control = pathlib.Path(sys.argv[2])
+hold_timeout = float(sys.argv[3])
+started = control / "delivery-started"
+release = control / "sink-release"
+
+
+class Handler(socketserver.StreamRequestHandler):
+    def handle(self) -> None:
+        try:
+            self.wfile.write(b"220 delayed-e2e-sink ESMTP\r\n")
+            self.wfile.flush()
+            in_data = False
+            while True:
+                raw = self.rfile.readline()
+                if not raw:
+                    return
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                command = line.upper()
+                if in_data:
+                    if line == ".":
+                        started.write_text("delivery in flight\n")
+                        deadline = time.monotonic() + hold_timeout
+                        while not release.exists() and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        if not release.exists():
+                            self.wfile.write(b"451 4.4.1 Delayed sink timed out\r\n")
+                        else:
+                            self.wfile.write(b"250 2.0.0 Queued\r\n")
+                        self.wfile.flush()
+                        return
+                elif command.startswith("EHLO") or command.startswith("HELO"):
+                    self.wfile.write(b"250-delayed-e2e-sink\r\n250 HELP\r\n")
+                elif command.startswith("MAIL FROM") or command.startswith("RCPT TO"):
+                    self.wfile.write(b"250 2.1.0 OK\r\n")
+                elif command == "DATA":
+                    self.wfile.write(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                    in_data = True
+                elif command == "QUIT":
+                    self.wfile.write(b"221 2.0.0 Bye\r\n")
+                    return
+                else:
+                    self.wfile.write(b"250 2.0.0 OK\r\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+with Server(("0.0.0.0", port), Handler) as server:
+    server.serve_forever()
+PY_STOP_SINK
+    stop_delivery_sink_pid=$!
+    python3 - "$stop_delivery_sink_port" <<'PY_WAIT_STOP_DELIVERY'
+import socket
+import sys
+import time
+
+port = int(sys.argv[1])
+for _ in range(100):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.2) as sock:
+            if sock.recv(64).startswith(b"220"):
+                sys.exit(0)
+    except OSError:
+        time.sleep(0.1)
+raise SystemExit("delayed SMTP sink did not start")
+PY_WAIT_STOP_DELIVERY
+
+    docker run --detach \
+        --name "$container" \
+        --publish "127.0.0.1:$stop_delivery_smtp_port:25" \
+        --add-host host.docker.internal:host-gateway \
+        --volume "$stop_delivery_dir/config/main.cf:/etc/postfix/main.cf:ro" \
+        --volume "$stop_delivery_dir/config/master.cf:/etc/postfix/master.cf:ro" \
+        --volume "$stop_delivery_dir/fixture.sh:/usr/libexec/postfix/stop-delivery-fixture:ro" \
+        --volume "$stop_delivery_dir/control:/tmp/stop-delivery-control" \
+        --volume "$stop_delivery_dir/queue:/var/spool/postfix" \
+        --volume "$stop_delivery_dir/data:/var/lib/postfix" \
+        "$image" >/dev/null
+    wait_for_postfix "$container"
+
+    python3 - "$container" "$stop_delivery_dir" "$stop_delivery_smtp_port" \
+        "${STOP_DELIVERY_START_TIMEOUT:-30}" "${STOP_DELIVERY_TIMEOUT:-30}" <<'PY_STOP_LIFECYCLE'
+import pathlib
+import smtplib
+import subprocess
+import sys
+import time
+
+container, control, smtp_port, start_timeout, stop_timeout = (
+    sys.argv[1], pathlib.Path(sys.argv[2]), int(sys.argv[3]),
+    float(sys.argv[4]), float(sys.argv[5]),
+)
+queue = control / "queue"
+fixture_pid_path = queue / "stop-delivery-fixture.pid"
+fixture_done = queue / "stop-delivery-fixture.done"
+fixture_orphans = queue / "stop-delivery-orphans.txt"
+fixture_release = control / "control" / "fixture-release"
+sink_release = control / "sink-release"
+stop_process = None
+
+
+def run(args, timeout=10):
+    return subprocess.run(
+        args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        timeout=timeout, check=False, text=True,
+    )
+
+
+def require(args, timeout=10):
+    result = run(args, timeout)
+    if result.returncode != 0:
+        raise RuntimeError("%s failed: %s" % (" ".join(args), result.stdout))
+    return result.stdout
+
+
+def wait_for(predicate, timeout, description):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.05)
+    raise RuntimeError("timed out waiting for " + description)
+
+
+def process_rows():
+    # docker top reports host PIDs, while master.pid and /proc inside the
+    # container use namespace PIDs. Read /proc in the target namespace so the
+    # fixture and master can be compared directly.
+    script = '''
+for stat in /proc/[0-9]*/stat; do
+    [ -r "$stat" ] || continue
+    read -r pid comm state ppid pgid _ < "$stat" || continue
+    case "$state" in Z|X) continue ;; esac
+    printf '%s %s %s\\n' "$pid" "$pgid" "$comm"
+done
+'''
+    output = require(["docker", "exec", container, "sh", "-c", script])
+    rows = {}
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) >= 3:
+            rows[int(fields[0])] = (int(fields[1]), fields[2])
+    return rows
+
+
+try:
+    wait_for(fixture_pid_path.exists, start_timeout, "the Postfix group fixture")
+    fixture_pid = int(fixture_pid_path.read_text().strip())
+    master_pid = int(require([
+        "docker", "exec", container, "cat", "/var/spool/postfix/pid/master.pid",
+    ]).strip())
+    rows = process_rows()
+    if fixture_pid not in rows or rows[fixture_pid][0] != master_pid:
+        raise RuntimeError(
+            "fixture is not in the master process group: pid=%s rows=%r"
+            % (fixture_pid, rows)
+        )
+
+    message = (
+        "From: stop-delivery@example.test\r\n"
+        "To: recipient@example.test\r\n"
+        "Subject: stop during delivery\r\n\r\n"
+        "The sink deliberately withholds its final response.\r\n"
+    )
+    with smtplib.SMTP("127.0.0.1", smtp_port, timeout=10) as client:
+        client.sendmail("stop-delivery@example.test", ["recipient@example.test"], message)
+    wait_for(
+        (control / "delivery-started").exists,
+        start_timeout,
+        "the delayed sink to receive the complete message",
+    )
+
+    grace = max(5, int(stop_timeout) - 5)
+    stop_process = subprocess.Popen(
+        ["docker", "stop", "--timeout", str(grace), container],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    deadline = time.monotonic() + stop_timeout
+    while time.monotonic() < deadline:
+        running = require([
+            "docker", "inspect", "--format", "{{.State.Running}}", container,
+        ]).strip()
+        if running != "true":
+            raise RuntimeError(
+                "container exited after the master stopped but before the "
+                "delayed process group was released"
+            )
+        status = run(["docker", "exec", container, "postfix", "status"])
+        if status.returncode != 0:
+            break
+        if stop_process.poll() is not None:
+            raise RuntimeError("docker stop returned before the master stopped")
+        time.sleep(0.05)
+    else:
+        raise RuntimeError("Postfix master did not stop within %gs" % stop_timeout)
+
+    if require([
+        "docker", "inspect", "--format", "{{.State.Running}}", container,
+    ]).strip() != "true":
+        raise RuntimeError(
+            "container exited after the master stopped but before the "
+            "delayed process group was released"
+        )
+    rows = process_rows()
+    if fixture_pid not in rows or rows[fixture_pid][0] != master_pid:
+        raise RuntimeError(
+            "PID 1 exited or the delayed group member vanished before release: %r"
+            % rows
+        )
+
+    fixture_release.touch()
+    sink_release.touch()
+    remaining = max(1.0, deadline - time.monotonic())
+    stop_output, _ = stop_process.communicate(timeout=remaining)
+    if stop_process.returncode != 0:
+        raise RuntimeError("docker stop failed: " + stop_output)
+
+    state = require([
+        "docker", "inspect", "--format",
+        "{{.State.Running}} {{.State.ExitCode}} {{.State.OOMKilled}}", container,
+    ]).split()
+    if len(state) != 3 or state[0] != "false" or state[2] != "false":
+        raise RuntimeError("unexpected final container state: %r" % state)
+    exit_code = int(state[1])
+    if exit_code == 137:
+        raise RuntimeError("container was SIGKILLed instead of shutting down orderly")
+    if exit_code not in (0, 143):
+        raise RuntimeError("unexpected exit code after SIGTERM: %s" % exit_code)
+
+    logs = require(["docker", "logs", container])
+    if "stopping the Postfix mail system" not in logs:
+        raise RuntimeError("no graceful-shutdown log line found")
+    if "with force" in logs:
+        raise RuntimeError("Postfix escalated shutdown to force")
+    if not fixture_done.exists():
+        raise RuntimeError("delayed group fixture did not finish before teardown")
+    orphans = fixture_orphans.read_text() if fixture_orphans.exists() else ""
+    if orphans.strip():
+        raise RuntimeError("live Postfix-group members remained: " + orphans.strip())
+
+    print(
+        "stop-during-delivery passed (master stopped while PID 1 supervised "
+        "PGID %s; no live group members; exit %s)"
+        % (master_pid, exit_code)
+    )
+except Exception as error:
+    print("stop-during-delivery failed: %s" % error, file=sys.stderr)
+    for evidence in (fixture_pid_path, fixture_done, fixture_orphans, fixture_release):
+        if evidence.exists():
+            print("%s: %r" % (evidence.name, evidence.read_text()), file=sys.stderr)
+    try:
+        print("final state: " + require([
+            "docker", "inspect", "--format",
+            "{{.State.Running}} {{.State.ExitCode}} {{.State.OOMKilled}}", container,
+        ]).strip(), file=sys.stderr)
+    except Exception:
+        pass
+    try:
+        print(require(["docker", "logs", container]), file=sys.stderr)
+    except Exception:
+        pass
+    raise SystemExit(1)
+finally:
+    fixture_release.touch()
+    sink_release.touch()
+    if stop_process is not None and stop_process.poll() is None:
+        stop_process.kill()
+        try:
+            stop_process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    subprocess.run(
+        ["docker", "rm", "-f", container],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    )
+PY_STOP_LIFECYCLE
+
+    kill "$stop_delivery_sink_pid" >/dev/null 2>&1 || true
+    wait "$stop_delivery_sink_pid" 2>/dev/null || true
+    stop_delivery_sink_pid=
+}
+
 reject_untrusted_relay() {
     # reject_untrusted_relay <container-name>
     target=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1")
@@ -532,6 +887,18 @@ stop_and_check_exit() {
 }
 
 docker network create --driver bridge "$network" >/dev/null
+
+case ${E2E_ONLY:-all} in
+    all) ;;
+    stop-during-delivery)
+        stop_during_delivery
+        exit 0
+        ;;
+    *)
+        echo "unknown E2E_ONLY phase: ${E2E_ONLY:-}" >&2
+        exit 2
+        ;;
+esac
 
 # ---------------------------------------------------------------------------
 # 1. Exact version reported by postconf.
@@ -608,6 +975,12 @@ echo "standard delivery, relay rejection and log presence passed"
 stop_and_check_exit "$container"
 docker rm "$container" >/dev/null
 stop_sink
+
+# ---------------------------------------------------------------------------
+# 2a. SIGTERM while the delayed SMTP sink is holding a delivery in flight.
+#     PID 1 must remain alive until the complete master process group is gone.
+# ---------------------------------------------------------------------------
+stop_during_delivery
 
 # ---------------------------------------------------------------------------
 # 3. Stream separation: docker logs merges stdout and stderr, so run Postfix
