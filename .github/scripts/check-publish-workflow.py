@@ -149,13 +149,14 @@ def check_workflow(workflow: str) -> None:
     normalized_condition = " ".join(promote_condition.split())
     expected_condition = (
         "${{ always() && needs.prepare.result == 'success' && "
-        "needs.build.result == 'success' && ( needs.attest.result == 'success' || "
-        "(needs.prepare.outputs.dry_run == 'true' && needs.attest.result == 'skipped') ) && "
-        "(needs.prepare.outputs.dry_run == 'true' || github.ref == 'refs/heads/main') }}"
+        "needs.prepare.outputs.operation == 'promote' && "
+        "needs.prepare.outputs.dry_run != 'true' && "
+        "needs.build.result == 'success' && needs.attest.result == 'success' && "
+        "github.ref == 'refs/heads/main' }}"
     )
     require(
         normalized_condition == expected_condition,
-        "promotion must require successful attestations for live runs and allow skips only for dry runs",
+        "live promotion must require successful attestations; dry-run promotion must be separate",
     )
 
 
