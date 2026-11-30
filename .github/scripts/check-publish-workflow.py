@@ -18,6 +18,7 @@ STEP_RE = re.compile(r"(?m)^      - ")
 USES_RE = re.compile(r"(?m)^        uses: ([^\s#]+)")
 PINNED_LOGIN_RE = re.compile(r"docker/login-action@[0-9a-f]{40}")
 PINNED_ATTEST_RE = re.compile(r"actions/attest@[0-9a-f]{40}")
+RELEASE_ASSETS = ("CHANGELOG.md", "result.txt", "sbom.json", "vuln.json", "scan-metadata.json")
 
 
 def require(condition: bool, message: str) -> None:
@@ -53,6 +54,25 @@ def action_ref(step: str) -> str:
 def input_value(step: str, name: str) -> str:
     match = re.search(rf"(?m)^          {re.escape(name)}: (.+)$", step)
     return match.group(1).strip() if match else ""
+
+
+def release_update_create_branches(release: str) -> tuple[str, str]:
+    """Split the release shell `if gh release view ...; then ... else ... fi`."""
+    step = next(
+        (item for item in steps(release) if "Create or update GitHub Release" in item),
+        None,
+    )
+    require(step is not None, "release job must create or update GitHub Releases")
+    run = step.split("run: |", 1)[1]
+    if_at = run.index("if gh release view")
+    then_at = run.index("then\n", if_at) + len("then\n")
+    else_marker = "\n          else\n"
+    fi_marker = "\n          fi"
+    else_at = run.index(else_marker, then_at)
+    fi_at = run.index(fi_marker, else_at + len(else_marker))
+    update_branch = run[then_at:else_at]
+    create_branch = run[else_at + len(else_marker) : fi_at]
+    return update_branch, create_branch
 
 
 def check_workflow(workflow: str) -> None:
@@ -222,12 +242,14 @@ def check_workflow(workflow: str) -> None:
     )
     require("GH_TOKEN: ${{ github.token }}" in release, "release job must authenticate GitHub CLI")
     require("python3 scripts/release-notes.py" in release, "release job must generate notes from CHANGELOG.md")
-    require("gh release create" in release, "release job must create GitHub Releases")
-    require("CHANGELOG.md" in release, "GitHub Releases must carry the changelog")
-    require("result.txt" in release, "GitHub Releases must carry scan result.txt")
-    require("sbom.json" in release, "GitHub Releases must carry SBOM")
-    require("vuln.json" in release, "GitHub Releases must carry vulnerability report")
-    require("scan-metadata.json" in release, "GitHub Releases must carry scan metadata")
+    update_branch, create_branch = release_update_create_branches(release)
+    require("gh release edit" in update_branch, "existing-release branch must update release notes")
+    require("gh release upload" in update_branch, "existing-release branch must upload release assets")
+    require("--clobber" in update_branch, "existing-release branch must replace assets with --clobber")
+    require("gh release create" in create_branch, "new-release branch must create GitHub Releases")
+    for asset in RELEASE_ASSETS:
+        require(asset in update_branch, f"existing-release branch must attach {asset}")
+        require(asset in create_branch, f"new-release branch must attach {asset}")
 
 
 def expect_mutation_failure(workflow: str, name: str, expected_error: str) -> None:
@@ -318,6 +340,28 @@ def self_test(workflow: str) -> None:
         "current run attempt's scan artifact",
     )
 
+    update_branch, create_branch = release_update_create_branches(release)
+    expect_mutation_failure(
+        workflow.replace(update_branch, "", 1),
+        "emptied update path",
+        "existing-release branch",
+    )
+
+    asset = "$scan_dir/scan-metadata.json"
+    require(asset in update_branch, "update-branch asset mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(update_branch, update_branch.replace(asset, "", 1), 1),
+        "existing-release branch missing scan-metadata.json",
+        "existing-release branch must attach scan-metadata.json",
+    )
+
+    require(asset in create_branch, "create-branch asset mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(create_branch, create_branch.replace(asset, "", 1), 1),
+        "new-release branch missing scan-metadata.json",
+        "new-release branch must attach scan-metadata.json",
+    )
+
     prepare = job_block(workflow, "prepare")
     require("fetch-depth: 2" in prepare, "fetch-depth mutation did not apply")
     expect_mutation_failure(
@@ -342,7 +386,7 @@ def main() -> int:
         return 1
 
     if sys.argv[1:] == ["--self-test"]:
-        print("publish workflow mutation self-test passed (9 regressions rejected)")
+        print("publish workflow mutation self-test passed (12 regressions rejected)")
     else:
         print("publish workflow credential, digest, and promotion checks passed")
     return 0
