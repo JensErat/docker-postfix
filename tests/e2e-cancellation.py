@@ -6,6 +6,9 @@ from __future__ import annotations
 import argparse
 import os
 import pathlib
+import re
+import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -20,7 +23,7 @@ def docker(*args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["docker", *args],
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.STDOUT,
         text=True,
         check=check,
         timeout=15,
@@ -55,6 +58,151 @@ def inspect_value(container: str, template: str) -> str:
     if result.returncode != 0:
         raise RuntimeError("could not inspect cancellation probe container %s" % container)
     return result.stdout.strip()
+
+
+def shell_function(source: str, name: str) -> str:
+    marker = name + "() {"
+    start = source.index(marker)
+    end = source.index("\n}", start) + 2
+    return source[start:end]
+
+
+def run_signal_window_regression(root: pathlib.Path) -> None:
+    source = (REPO / "scripts/e2e-for-version.sh").read_text(encoding="utf-8")
+    functions = "\n\n".join(
+        shell_function(source, name) for name in ("signal_child", "forward_signal")
+    )
+    for group in (False, True):
+        if group and shutil.which("setsid") is None:
+            print("signal-window group sweep skipped (setsid unavailable)")
+            continue
+        case = root / ("signal-window-%s" % str(group).lower())
+        case.mkdir()
+        child = case / "child.sh"
+        child.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            "ready=$1\n"
+            "term=$2\n"
+            "trap 'printf TERM > \"$term\"; exit 0' TERM\n"
+            ": > \"$ready\"\n"
+            "while :; do sleep 1; done\n",
+            encoding="utf-8",
+        )
+        harness = case / "harness.sh"
+        harness.write_text(
+            "set -eu\n"
+            "tmp=$1\n"
+            "child_script=$2\n"
+            "ready=$3\n"
+            "term=$4\n"
+            "pid_file=$5\n"
+            "child_group=%s\n"
+            "child_pid=\n"
+            "%s\n"
+            "if [ \"$child_group\" = true ]; then\n"
+            "    setsid sh \"$child_script\" \"$ready\" \"$term\" &\n"
+            "else\n"
+            "    sh \"$child_script\" \"$ready\" \"$term\" &\n"
+            "fi\n"
+            "printf '%%s\\n' \"$!\" > \"$pid_file\"\n"
+            "while [ ! -e \"$ready\" ]; do sleep 0.01; done\n"
+            "forward_signal TERM 143\n"
+            % (str(group).lower(), functions),
+            encoding="utf-8",
+        )
+        ready = case / "ready"
+        term = case / "term"
+        pid_file = case / "child.pid"
+        proc = subprocess.Popen(
+            ["sh", str(harness), str(case), str(child), str(ready), str(term), str(pid_file)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            output, _ = proc.communicate(timeout=15)
+            if proc.returncode != 143:
+                raise RuntimeError("expected status 143, got %s: %s" % (proc.returncode, output))
+            if not term.exists() or term.read_text(encoding="ascii") != "TERM":
+                raise RuntimeError("empty-PID sweep did not signal its background child")
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if pid_file.exists():
+                child_pid = int(pid_file.read_text(encoding="ascii").strip())
+                try:
+                    if group:
+                        os.killpg(child_pid, signal.SIGKILL)
+                    else:
+                        os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        print("signal-window empty-PID sweep passed (child_group=%s)" % str(group).lower())
+
+
+def run_sink_host_regression() -> None:
+    source = (REPO / "tests/e2e.sh").read_text(encoding="utf-8")
+    image_match = re.search(
+        r"^python_image=(python:3-alpine@sha256:[0-9a-f]{64})$", source, re.MULTILINE
+    )
+    probe_match = re.search(r"probe = r'''(.*?)'''", source, re.DOTALL)
+    if image_match is None or probe_match is None:
+        raise RuntimeError("could not extract the pinned helper image/readiness probe")
+    helper_image = image_match.group(1)
+    probe = probe_match.group(1)
+    token = secrets.token_hex(16)
+    run_id = "readiness-%d" % time.time_ns()
+    network = "postfix-e2e-net-" + run_id
+    container = "postfix-e2e-sink-" + run_id
+    volume = container + "-messages"
+    try:
+        docker("network", "create", network)
+        docker("volume", "create", volume)
+        docker(
+            "create", "--name", container, "--network", network,
+            "--network-alias", "smtp-sink", "--volume", volume + ":/messages",
+            helper_image, "python3", "/smtp_sink.py", "--port", "2525",
+            "--output", "/messages/messages.txt", "--ready-file", "/messages/ready.json",
+            "--banner-token", token,
+        )
+        docker("cp", str(REPO / "tests/smtp_sink.py"), container + ":/smtp_sink.py")
+        docker("start", container)
+        deadline = time.monotonic() + 10
+        while True:
+            valid = docker("exec", container, "python3", "-c", probe, token, check=False)
+            if valid.returncode == 0:
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError("valid readiness probe failed: " + valid.stdout)
+            time.sleep(0.05)
+
+        set_host = (
+            "import json,pathlib,sys; "
+            "p=pathlib.Path('/messages/ready.json'); "
+            "d=json.loads(p.read_text()); d['host']=sys.argv[1]; "
+            "p.write_text(json.dumps(d))"
+        )
+        for host in ("127.0.0.1", "::1", "localhost", "0.0.0.0", "::"):
+            docker("exec", container, "python3", "-c", set_host, host)
+            result = docker("exec", container, "python3", "-c", probe, token, check=False)
+            expected = (
+                "not a numeric interface address"
+                if host == "localhost"
+                else "loopback/unspecified"
+            )
+            if result.returncode == 0 or expected not in result.stdout:
+                raise RuntimeError(
+                    "readiness accepted forbidden host %r: %s" % (host, result.stdout)
+                )
+        print("sink-host readiness negative probes passed")
+    finally:
+        docker("rm", "--force", container, check=False)
+        docker("network", "rm", network, check=False)
+        docker("volume", "rm", "--force", volume, check=False)
 
 
 def run_case(
@@ -163,6 +311,8 @@ def main() -> int:
         prefix="postfix-e2e-cancellation-", dir=temp_root
     ) as temporary:
         log_dir = pathlib.Path(temporary)
+        run_signal_window_regression(log_dir)
+        run_sink_host_regression()
         run_case(
             "e2e-term",
             ["sh", "tests/e2e.sh", args.image],

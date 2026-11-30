@@ -34,7 +34,10 @@ target assumes that image already exists.
 The cancellation check interrupts the standard harness with SIGTERM, the
 per-version wrapper with SIGINT, and the TLS harness with SIGTERM after a real
 container exists. It requires exit status 143/130/143 and verifies that the
-container, sink volume and dedicated network are removed.
+container, sink volume and dedicated network are removed. It also runs two
+focused regressions: an empty-`child_pid` signal sweep against both a direct
+child and a `setsid` process group, and the actual readiness probe against
+forbidden advertised hosts (`127.0.0.1`, `::1`, `localhost`, `0.0.0.0`, and `::`).
 
 Optional inputs:
 
