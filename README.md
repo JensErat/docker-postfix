@@ -14,27 +14,35 @@ the mail queue and Postfix-owned data on volumes.
   build matrix are active.
 - Renovate is configured but runs **dry-run only**. It validates the config and
   reports what it would change; it never opens, updates, labels, or merges PRs.
-- GHCR publishing is **implemented but not active for this branch**. The
-  `publish` workflow triggers only on `main`, a daily schedule, or manual
-  dispatch. Build jobs push immutable run-scoped tags; a separate job promotes
-  aliases only after the whole matrix passes. Until the branch is merged to
-  `main`, build images locally and pin any registry reference yourself.
+- GHCR publishing is implemented. The `publish` workflow triggers on `main`, a
+  daily schedule, or manual dispatch; live registry writes are gated to `main`.
+  Build jobs push immutable run-scoped tags, and a separate job promotes aliases
+  only after the whole matrix and attestation pass. Do not assume a registry
+  alias exists until the workflow has completed successfully.
 
 ## Supported releases
 
+<!-- supported-releases:start -->
 | Branch | Version |
 | --- | --- |
 | 3.11 | 3.11.8 |
 | 3.10 | 3.10.15 |
 | 3.9 | 3.9.16 |
 | 3.8 | 3.8.22 |
+<!-- supported-releases:end -->
 
 [`versions/postfix.json`](versions/postfix.json) is the source of truth. Each
-entry records an exact upstream tarball SHA-256. `scripts/fetch-postfix.sh`
+entry records an exact upstream tarball SHA-256. The direct tarball URL is
+`<source.baseUrl>/official/postfix-<version>.tar.gz`. `scripts/fetch-postfix.sh`
 downloads over HTTPS, checks the checksum, and verifies the detached GPG
 signature against the pinned key in `keys/wietse.gpg` and the pinned
 fingerprint in the manifest; verification is fail-closed. Out-of-support
 branches (3.7 and older) are not built or published by this project.
+
+`make check` verifies that this table matches the manifest. Image-level release
+notes and upstream Postfix security information are in
+[`CHANGELOG.md`](CHANGELOG.md); a Postfix version bump cannot pass `make check`
+without its corresponding changelog entry.
 
 ## Image flavors and tags
 
@@ -89,7 +97,7 @@ docker run --rm --name postfix \
 ```
 
 Swap the image name for whatever you built with `make build IMAGE=...`, or for
-a digest-pinned reference once publishing is available. Send mail through
+a digest-pinned published reference. Send mail through
 `127.0.0.1:2525`; the defaults accept relay submissions only from loopback
 clients.
 
@@ -118,7 +126,7 @@ services:
     volumes:
       - postfix-queue:/var/spool/postfix
       - postfix-data:/var/lib/postfix
-      - ./main.cf:/etc/postfix/main.cf:ro
+      - ./config/main.cf:/etc/postfix/main.cf:ro
       # Optional: certificate material for the main.cf TLS settings.
       # - ./tls:/etc/postfix/tls:ro
     healthcheck:
@@ -197,15 +205,24 @@ reload it with `docker exec postfix postfix reload`.
 
 ## Local build and test
 
-Requirements: Docker with BuildKit, `make`, Python 3, and `sh`. The no-token
-updater test also needs GnuPG (`gpg` and `gpgconf`). `make scan` and
-`make test` also require Trivy on `PATH`; a missing scanner fails closed. The
-publishing and PR-CI workflows install Trivy `v0.76.2` from a commit-pinned
-setup action and verify its linux/amd64 binary checksum. Set `TRIVY_VERSION` and
-`TRIVY_SHA256` to the workflow values to enforce the same scanner locally.
+From a fresh clone:
 
 ```sh
-make check       # manifest, tag, shell, and Python validation
+git clone https://github.com/JensErat/docker-postfix.git
+cd docker-postfix
+make test        # check + build + SMTP/cancellation/TLS E2E + scan
+```
+
+Requirements: Docker with BuildKit, `make`, Python 3, and `sh`. The no-token
+updater test also needs GnuPG (`gpg` and `gpgconf`). `make scan` and
+`make test` also require Trivy on `PATH`; a missing scanner fails closed, while
+CVE findings are report-only. The publishing and PR-CI workflows install Trivy
+`v0.76.2` from a commit-pinned setup action and verify its linux/amd64 binary
+checksum. Set `TRIVY_VERSION` and `TRIVY_SHA256` to the workflow values to
+enforce the same scanner locally.
+
+```sh
+make check       # manifest, changelog, README table, license, tag, shell, and Python validation
 make build       # standard image for the newest supported release
 make e2e             # SMTP end-to-end test of $(IMAGE)
 make e2e-cancellation # INT/TERM cleanup proof against $(IMAGE)
@@ -235,8 +252,9 @@ overridable in the [`Makefile`](Makefile). The E2E scripts accept an image
 reference directly, for example
 `tests/e2e.sh jenserat/postfix:3.11.8-bootstrap`; optional ports and
 dev-image inputs are listed in [`tests/README.md`](tests/README.md). Tests use
-throwaway containers and volumes, never `--privileged`, host mounts, or the
-Docker socket.
+throwaway containers and controlled temporary bind mounts for generated
+configuration, queue/data directories, and TLS material. They never use
+`--privileged` or the Docker socket.
 
 The older branches need a build-time `uname -r` shim because their `makedefs`
 recognizes Linux 6.x only. It exists solely in the build stage; the verified
@@ -312,17 +330,23 @@ the container user. Use a read-only root filesystem, writable queue/data
 volumes, the minimal tested capability set, and no-new-privileges only with the
 caveat below. Relay is limited to loopback clients by default. See
 [SECURITY.md](SECURITY.md) for reporting and [Hardening](docs/hardening.md) for
-the tested runtime configuration. Do not use `--privileged`, host mounts, or the
-Docker socket.
+the tested runtime configuration. Do not use `--privileged` or the Docker
+socket. Limit host bind mounts to deliberate read-only configuration/TLS inputs
+and dedicated writable queue/data directories; named volumes are preferable for
+the latter.
 
 ## License
 
 Postfix is distributed under the Eclipse Public License 2.0 **or** the IBM
 Public License 1.0, at the recipient's choice. The combined upstream license
 text is in [`LICENSE`](LICENSE) and is copied into the image at
-`/usr/share/doc/postfix/LICENSE`; image metadata declares
-`org.opencontainers.image.licenses="EPL-2.0 OR IPL-1.0"`. Original
-contributions to this repository are offered under the same dual license.
-Source-availability information is in [`NOTICE`](NOTICE). Run
-`python3 scripts/check-license.py` to verify those markers; it exits non-zero
-on any missing marker and is not yet wired into `make check`.
+`/usr/share/doc/postfix/LICENSE`. [`NOTICE`](NOTICE) and the source manifest are
+also copied into the runtime image at `/usr/share/doc/postfix/NOTICE` and
+`/usr/share/doc/postfix/source-manifest.json`; image metadata declares
+`org.opencontainers.image.licenses="EPL-2.0 OR IPL-1.0"`. Original contributions
+to this repository are offered under the same dual license. Source tarball URLs
+and SHA-256 values are recorded in [`versions/postfix.json`](versions/postfix.json).
+
+`make check` runs `python3 scripts/check-license.py` and its self-test. The
+check fails on missing license/notice markers, a missing manifest source URL, or
+a missing/incorrect OCI license label in either runtime stage.
