@@ -119,7 +119,7 @@ jobs:
           {
             echo '### Vulnerability scan (report-only)'
             echo
-            echo 'CVE findings do not block `ci-success`; scanner/tool/schema errors still fail the scan.'
+            echo 'CVE findings do not block ci-success; scanner/tool/schema errors still fail the scan.'
             echo
             echo '```text'
             cat "$SCAN_RESULT"
