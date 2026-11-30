@@ -68,6 +68,7 @@ Optional inputs:
 | `SCAN_REQUIRE_DIGEST` | `scripts/scan.sh` | set to `true` to reject anything except `repository@sha256:<64 hex>` |
 | `TRIVY_VERSION` | `scripts/scan.py` | optional exact scanner version, with or without a leading `v` |
 | `TRIVY_SHA256` | `scripts/scan.py` | optional exact SHA-256 of the scanner binary |
+| `TRIVY_CACHE_DIR` | `scripts/scan.py` | Trivy cache directory; defaults to `$XDG_CACHE_HOME/trivy` or `~/.cache/trivy` |
 
 All temporary directories live under `/tmp` (or `/tmp/opencode` for the
 per-version wrapper) and are removed on exit. Certificates and private keys are
@@ -177,19 +178,25 @@ slow start nor a failed stop can hang the harness.
 - generates an SPDX JSON SBOM and validates its schema and JSON structure;
 - scans with vulnerability scanning only, includes every severity and unfixed
   findings, and disables local Trivy config/ignore files;
-- validates the Trivy JSON schema and fails on malformed results or unknown
-  severities instead of treating them as zero findings;
+- validates the Trivy JSON schema, allows an omitted `Vulnerabilities` key as
+  empty, but rejects a present non-list value (including explicit `null`);
+- compares the report target and repository digest with the requested digest
+  before applying policy;
+- reads Trivy's cached DB metadata and records its update/download timestamps and
+  age; missing, malformed, or future-dated DB metadata fails closed;
 - fails on HIGH and CRITICAL findings; MEDIUM, LOW, and UNKNOWN are reported but
   non-blocking;
 - writes `result.txt` and `scan-metadata.json`, including the exact image
-  reference, scanner version, policy, counts, and pass/block/error status;
+  reference, verified report target, scanner version, DB age, policy, counts,
+  and pass/block/error status;
 - accepts `SCAN_IMAGE_SOURCE=remote` with `SCAN_REQUIRE_DIGEST=true` for the
   publishing gate, and defaults to the local Docker daemon for `make scan`.
 
 `python3 scripts/scan.py --self-test` runs fixture-based tests for success,
 missing scanners, version/checksum mismatch, execution errors, malformed output,
-digest binding, dry-run source selection, SBOM schemas, and severity policy. It is part
-of `make check` and does not require Trivy or network access.
+explicit null findings, report/digest binding, DB metadata age/failures, dry-run
+source selection, SBOM schemas, and severity policy. It is part of `make check`
+and does not require Trivy or network access.
 
 ## Hardening observations
 

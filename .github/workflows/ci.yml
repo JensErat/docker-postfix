@@ -95,6 +95,7 @@ jobs:
         id: test
         env:
           SCAN_OUTPUT_DIR: ${{ runner.temp }}/scan
+          TRIVY_CACHE_DIR: ${{ runner.temp }}/trivy-cache
         run: make test
       # A vulnerable candidate must still fail the job. Preserve its evidence
       # and explain the policy in the job summary instead of discarding the

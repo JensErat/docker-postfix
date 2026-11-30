@@ -89,9 +89,9 @@ def evaluate_report(data: Any) -> tuple[dict[str, int], list[dict[str, str]]]:
         target = result.get("Target")
         if not isinstance(target, str) or not target:
             raise ScanError("vulnerability result has no Target")
-        vulnerabilities = result.get("Vulnerabilities")
-        if vulnerabilities is None:
+        if "Vulnerabilities" not in result:
             continue
+        vulnerabilities = result["Vulnerabilities"]
         if not isinstance(vulnerabilities, list):
             raise ScanError(f"vulnerability result {target!r} has an invalid Vulnerabilities list")
         for vulnerability in vulnerabilities:
@@ -112,6 +112,83 @@ def evaluate_report(data: Any) -> tuple[dict[str, int], list[dict[str, str]]]:
     return counts, blocking
 
 
+def split_digest_reference(reference: str) -> tuple[str, str]:
+    repository, digest = reference.rsplit("@", 1)
+    # A tag may precede the digest. Ignore it when comparing repository names,
+    # while preserving registry ports because their colon precedes the slash.
+    last_slash = repository.rfind("/")
+    last_colon = repository.rfind(":")
+    if last_colon > last_slash:
+        repository = repository[:last_colon]
+    return repository, digest
+
+
+def validate_report_target(data: dict[str, Any], image: str) -> dict[str, Any]:
+    metadata = data["Metadata"]
+    reference = metadata.get("Reference")
+    if not isinstance(reference, str) or not reference:
+        raise ScanError("vulnerability report has no Reference target")
+    repo_digests = metadata.get("RepoDigests", [])
+    if not isinstance(repo_digests, list) or not all(isinstance(item, str) for item in repo_digests):
+        raise ScanError("vulnerability report has an invalid RepoDigests list")
+
+    target: dict[str, Any] = {"reference": reference, "repo_digests": repo_digests}
+    if "@sha256:" not in image:
+        return target
+
+    requested_repository, requested_digest = split_digest_reference(image)
+    # When Reference carries a digest it is authoritative; a contradictory
+    # RepoDigests entry must not be able to rescue a report for another target.
+    candidates = [reference] if "@" in reference else repo_digests
+    for candidate in candidates:
+        if "@" not in candidate:
+            continue
+        repository, digest = split_digest_reference(candidate)
+        if repository == requested_repository and digest == requested_digest:
+            target["requested_digest"] = requested_digest
+            target["digest_matched"] = True
+            return target
+    raise ScanError(
+        f"vulnerability report target does not match requested {requested_repository}@{requested_digest}"
+    )
+
+
+def parse_db_timestamp(value: Any, field: str) -> datetime:
+    if not isinstance(value, str) or not value:
+        raise ScanError(f"vulnerability database metadata has an invalid {field}")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ScanError(f"vulnerability database metadata has an invalid {field}: {exc}") from exc
+    if parsed.tzinfo is None:
+        raise ScanError(f"vulnerability database metadata {field} has no timezone")
+    return parsed.astimezone(timezone.utc)
+
+
+def read_vulnerability_db(cache_dir: Path) -> dict[str, Any]:
+    data = load_json_object(cache_dir / "db" / "metadata.json", "vulnerability database metadata")
+    if type(data.get("Version")) is not int or data["Version"] < 1:
+        raise ScanError("vulnerability database metadata has an invalid Version")
+    updated_at = parse_db_timestamp(data.get("UpdatedAt"), "UpdatedAt")
+    downloaded_at = parse_db_timestamp(data.get("DownloadedAt"), "DownloadedAt")
+    next_update = None
+    if "NextUpdate" in data:
+        next_update = parse_db_timestamp(data["NextUpdate"], "NextUpdate")
+    observed_at = datetime.now(timezone.utc)
+    age_seconds = int((observed_at - updated_at).total_seconds())
+    if age_seconds < 0:
+        raise ScanError("vulnerability database UpdatedAt is in the future")
+    return {
+        "version": data["Version"],
+        "updated_at": updated_at.isoformat(),
+        "downloaded_at": downloaded_at.isoformat(),
+        "next_update": next_update.isoformat() if next_update else None,
+        "observed_at": observed_at.isoformat(),
+        "age_seconds": age_seconds,
+        "age_hours": round(age_seconds / 3600, 3),
+    }
+
+
 def write_json(path: Path, data: dict[str, Any]) -> None:
     path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
@@ -125,6 +202,10 @@ def result_text(metadata: dict[str, Any]) -> str:
         f"POLICY={','.join(FAIL_SEVERITIES)}",
         f"STATUS={metadata['status']}",
     ]
+    database = metadata.get("vulnerability_db")
+    if isinstance(database, dict):
+        lines.append(f"DB_UPDATED_AT={database['updated_at']}")
+        lines.append(f"DB_AGE_SECONDS={database['age_seconds']}")
     findings = metadata.get("findings")
     if isinstance(findings, dict):
         lines.extend(f"{severity}={findings.get(severity, 0)}" for severity in KNOWN_SEVERITIES)
@@ -211,12 +292,16 @@ def scan_image(image: str, outdir: Path, image_source: str, require_digest: bool
         if not trivy:
             raise ScanError("Trivy is not installed or is not on PATH")
         metadata["scanner_version"], metadata["scanner_sha256"] = verify_scanner(trivy, outdir)
+        cache_root = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache")))
+        cache_dir = Path(os.environ.get("TRIVY_CACHE_DIR", str(cache_root / "trivy"))).expanduser()
 
         common = [
             trivy,
             "image",
             "--config",
             "",
+            "--cache-dir",
+            str(cache_dir),
             "--image-src",
             image_source,
             "--scanners",
@@ -264,6 +349,8 @@ def scan_image(image: str, outdir: Path, image_source: str, require_digest: bool
         )
         report = load_json_object(vuln_path, "vulnerability report")
         counts, blocking = evaluate_report(report)
+        metadata["report_target"] = validate_report_target(report, image)
+        metadata["vulnerability_db"] = read_vulnerability_db(cache_dir)
         metadata["vulnerability_report"] = vuln_path.name
         metadata["findings"] = counts
         metadata["blocking_findings"] = blocking
@@ -322,13 +409,37 @@ if (mode == "malformed" and "spdx-json" in args) or (mode == "malformed-report" 
 elif "spdx-json" in args:
     output.write_text(json.dumps({"spdxVersion": "SPDX-2.3", "packages": [{"name": "postfix"}]}), encoding="utf-8")
 else:
+    if mode != "missing-db":
+        cache_dir = Path(args[args.index("--cache-dir") + 1])
+        (cache_dir / "db").mkdir(parents=True, exist_ok=True)
+        db_metadata = {
+            "Version": 2,
+            "UpdatedAt": os.environ.get("FAKE_DB_UPDATED_AT", "2026-01-01T00:00:00Z"),
+            "DownloadedAt": "2026-01-02T00:00:00Z",
+            "NextUpdate": "2026-01-03T00:00:00Z",
+        }
+        (cache_dir / "db" / "metadata.json").write_text(
+            "{" if mode == "malformed-db" else json.dumps(db_metadata),
+            encoding="utf-8",
+        )
     vulnerabilities = []
     if mode == "findings":
         vulnerabilities = [{"VulnerabilityID": "CVE-TEST", "Severity": os.environ.get("FAKE_SEVERITY", "HIGH")}]
+    reference = args[-1]
+    if mode == "wrong-digest":
+        reference = reference.rsplit("@", 1)[0] + "@sha256:" + "b" * 64
+    metadata = {"ImageID": "sha256:test", "Reference": reference, "RepoDigests": [reference]}
+    if mode == "missing-target":
+        metadata.pop("Reference")
+    result = {"Target": "debian:13"}
+    if mode == "null-vulns":
+        result["Vulnerabilities"] = None
+    elif mode != "missing-vulnerabilities":
+        result["Vulnerabilities"] = vulnerabilities
     output.write_text(json.dumps({
         "SchemaVersion": 2,
-        "Metadata": {"ImageID": "sha256:test"},
-        "Results": [{"Target": "debian:13", "Vulnerabilities": vulnerabilities}],
+        "Metadata": metadata,
+        "Results": [result],
     }), encoding="utf-8")
 """,
             encoding="utf-8",
@@ -352,6 +463,7 @@ else:
             "FAKE_ARGS_LOG": str(self.args_log),
             "TRIVY_VERSION": "v0.76.2",
             "TRIVY_SHA256": expected_sha or hashlib.sha256(self.trivy.read_bytes()).hexdigest(),
+            "TRIVY_CACHE_DIR": str(self.root / "cache"),
         }
         outdir = self.root / "out"
         with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -368,6 +480,10 @@ else:
         self.assertEqual(metadata["image_source"], "remote")
         self.assertEqual(metadata["scanner_version"], "0.76.2")
         self.assertEqual(metadata["scanner_sha256"], hashlib.sha256(self.trivy.read_bytes()).hexdigest())
+        self.assertTrue(metadata["report_target"]["digest_matched"])
+        self.assertEqual(metadata["report_target"]["requested_digest"], self.image.rsplit("@", 1)[1])
+        self.assertEqual(metadata["vulnerability_db"]["updated_at"], "2026-01-01T00:00:00+00:00")
+        self.assertGreaterEqual(metadata["vulnerability_db"]["age_seconds"], 0)
         calls = [json.loads(line) for line in self.args_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(calls), 3)
         for call in calls[1:]:
@@ -408,6 +524,44 @@ else:
         self.assertIn("status 7", self.metadata()["error"])
         self.assertTrue((self.root / "out" / "sbom.json").is_file())
         self.assertIn("simulated scanner failure", (self.root / "out" / "scan.err").read_text(encoding="utf-8"))
+
+    def test_explicit_null_vulnerabilities_fails_closed(self) -> None:
+        with mock.patch.dict(os.environ, {"FAKE_TRIVY_MODE": "null-vulns"}):
+            self.assertEqual(self.run_scan(), 1)
+        self.assertEqual(self.metadata()["status"], "error")
+        self.assertIn("invalid Vulnerabilities list", self.metadata()["error"])
+
+    def test_missing_vulnerabilities_key_is_empty(self) -> None:
+        with mock.patch.dict(os.environ, {"FAKE_TRIVY_MODE": "missing-vulnerabilities"}):
+            self.assertEqual(self.run_scan(), 0)
+        self.assertEqual(sum(self.metadata()["findings"].values()), 0)
+
+    def test_report_digest_mismatch_fails_closed(self) -> None:
+        with mock.patch.dict(os.environ, {"FAKE_TRIVY_MODE": "wrong-digest"}):
+            self.assertEqual(self.run_scan(), 1)
+        self.assertEqual(self.metadata()["status"], "error")
+        self.assertIn("does not match requested", self.metadata()["error"])
+
+    def test_missing_report_target_fails_closed(self) -> None:
+        with mock.patch.dict(os.environ, {"FAKE_TRIVY_MODE": "missing-target"}):
+            self.assertEqual(self.run_scan(), 1)
+        self.assertIn("no Reference target", self.metadata()["error"])
+
+    def test_missing_database_metadata_fails_closed(self) -> None:
+        with mock.patch.dict(os.environ, {"FAKE_TRIVY_MODE": "missing-db"}):
+            self.assertEqual(self.run_scan(), 1)
+        self.assertEqual(self.metadata()["status"], "error")
+        self.assertIn("vulnerability database metadata", self.metadata()["error"])
+
+    def test_malformed_database_metadata_fails_closed(self) -> None:
+        with mock.patch.dict(os.environ, {"FAKE_TRIVY_MODE": "malformed-db"}):
+            self.assertEqual(self.run_scan(), 1)
+        self.assertIn("unparseable", self.metadata()["error"])
+
+    def test_future_database_timestamp_fails_closed(self) -> None:
+        with mock.patch.dict(os.environ, {"FAKE_DB_UPDATED_AT": "2999-01-01T00:00:00Z"}):
+            self.assertEqual(self.run_scan(), 1)
+        self.assertIn("UpdatedAt is in the future", self.metadata()["error"])
 
     def test_high_and_critical_findings_block_end_to_end(self) -> None:
         for severity in FAIL_SEVERITIES:
@@ -483,11 +637,50 @@ else:
             {"SchemaVersion": 2, "Metadata": {}, "Results": []},
             {"SchemaVersion": 2, "Metadata": {}, "Results": [{"Target": "debian:13", "Vulnerabilities": [{"VulnerabilityID": "CVE-X", "Severity": "SEVERE"}]}]},
             {"SchemaVersion": 2, "Metadata": {}, "Results": [{"Target": "debian:13", "Vulnerabilities": {}}]},
+            {"SchemaVersion": 2, "Metadata": {}, "Results": [{"Target": "debian:13", "Vulnerabilities": None}]},
             {"SchemaVersion": 2, "Results": []},
         ]
         for report in reports:
             with self.subTest(report=report), self.assertRaises(ScanError):
                 evaluate_report(report)
+
+    def test_report_target_matches_digest_and_ignores_tag(self) -> None:
+        digest = "a" * 64
+        report = {
+            "Metadata": {
+                "Reference": f"ghcr.io/example/postfix:latest@sha256:{digest}",
+                "RepoDigests": [],
+            }
+        }
+        target = validate_report_target(report, f"ghcr.io/example/postfix@sha256:{digest}")
+        self.assertTrue(target["digest_matched"])
+
+    def test_report_target_rejects_different_repository(self) -> None:
+        digest = "a" * 64
+        report = {
+            "Metadata": {
+                "Reference": f"ghcr.io/example/other@sha256:{digest}",
+                "RepoDigests": [],
+            }
+        }
+        with self.assertRaises(ScanError):
+            validate_report_target(report, f"ghcr.io/example/postfix@sha256:{digest}")
+
+    def test_report_target_rejects_non_list_repo_digests(self) -> None:
+        report = {"Metadata": {"Reference": "ghcr.io/example/postfix:latest", "RepoDigests": None}}
+        with self.assertRaises(ScanError):
+            validate_report_target(report, "ghcr.io/example/postfix:latest")
+
+    def test_report_target_rejects_contradictory_repo_digest(self) -> None:
+        digest = "a" * 64
+        report = {
+            "Metadata": {
+                "Reference": f"ghcr.io/example/postfix@sha256:{'b' * 64}",
+                "RepoDigests": [f"ghcr.io/example/postfix@sha256:{digest}"],
+            }
+        }
+        with self.assertRaises(ScanError):
+            validate_report_target(report, f"ghcr.io/example/postfix@sha256:{digest}")
 
     def test_sbom_schema_validation(self) -> None:
         self.assertEqual(validate_sbom({"spdxVersion": "SPDX-2.3", "packages": [{"name": "postfix"}]}), ("spdx", 1))
