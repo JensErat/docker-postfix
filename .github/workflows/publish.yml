@@ -19,14 +19,15 @@ name: Publish images
 #      matrix artifact is missing and tells the operator to re-run all jobs.
 #      Mixed-attempt artifacts are rejected even when the matrix is present.
 #   3. A separate promoter runs only after EVERY matrix entry (and the
-#      attestation job) succeeded, and moves aliases from digests only. Live
-#      promotion additionally requires an attestation success, not a skip or a
-#      cancellation, and requires the promoted commit to be the current main
-#      head. A rerun of an old run must not move aliases backward. Monotonic
-#      registry version checks and an explicit rollback mode are deferred to
-#      issue #19.
-#   4. Live work (push/attest/promote) is gated on refs/heads/main. Anywhere
-#      else - including a manual dispatch - resolves to dry_run=true.
+#      attestation job) succeeded, and moves aliases from digests only. Its first
+#      guard requires the promoted commit to be the current main head. A second
+#      preflight reads every protected registry alias and refuses to move
+#      latest, major, or branch aliases to an older OCI-labelled Postfix version.
+#      Missing version metadata, conflicting platforms, and inspection failures
+#      fail closed. An explicit rollback dispatch is the only backward path.
+#   4. Live work (push/attest/promote/rollback) is gated on refs/heads/main.
+#      Normal publishing anywhere else - including a manual dispatch - resolves
+#      to dry_run=true. Rollback instead refuses off-main or dry-run dispatches.
 #
 # workflow_dispatch with dry_run=true (or any run outside refs/heads/main)
 # builds and tests the candidate locally, skips registry writes, and exercises
@@ -47,6 +48,23 @@ on:
         type: boolean
         required: false
         default: false
+      rollback:
+        description: Roll back existing aliases to an explicit digest instead of building
+        type: boolean
+        required: false
+        default: false
+      rollback_digest:
+        description: Rollback target digest (sha256:...); required with rollback
+        type: string
+        required: false
+      rollback_aliases:
+        description: Rollback aliases as a comma-separated list; required with rollback
+        type: string
+        required: false
+      rollback_approval:
+        description: Type ROLLBACK to approve intentional backward alias movement
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -68,6 +86,7 @@ jobs:
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       dry_run: ${{ steps.mode.outputs.dry_run }}
+      operation: ${{ steps.mode.outputs.operation }}
       source_mirror: ${{ steps.source.outputs.mirror }}
       source_key_file: ${{ steps.source.outputs.key_file }}
       source_fingerprint: ${{ steps.source.outputs.fingerprint }}
@@ -80,22 +99,44 @@ jobs:
         uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
           python-version: '3.12'
-      - name: Resolve dry-run mode
+      - name: Resolve publish operation and dry-run mode
         id: mode
         env:
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_ROLLBACK: ${{ inputs.rollback }}
+          ROLLBACK_DIGEST: ${{ inputs.rollback_digest }}
+          ROLLBACK_ALIASES: ${{ inputs.rollback_aliases }}
+          ROLLBACK_APPROVAL: ${{ inputs.rollback_approval }}
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
         run: |
           set -eu
-          # Live publishing is only reachable from the main branch. A scheduled
-          # run uses the default branch and a dispatch can pick any ref, so both
-          # are forced into dry-run mode off main.
-          if [ "$INPUT_DRY_RUN" = "true" ] || [ "$EVENT_NAME" = "pull_request" ] || [ "$REF" != "refs/heads/main" ]; then
-            echo "dry_run=true" >> "$GITHUB_OUTPUT"
-            echo "forcing dry-run: ref=$REF event=$EVENT_NAME input=$INPUT_DRY_RUN" >&2
-          else
+          if [ "$INPUT_ROLLBACK" = "true" ]; then
+            # Rollback is a live, main-only operation. Refuse ambiguous dispatch
+            # combinations rather than silently turning them into a build.
+            if [ "$EVENT_NAME" != "workflow_dispatch" ] || [ "$REF" != "refs/heads/main" ] || [ "$INPUT_DRY_RUN" = "true" ]; then
+              echo 'rollback requires a non-dry-run workflow_dispatch from refs/heads/main' >&2
+              exit 1
+            fi
+            for value in "$ROLLBACK_DIGEST" "$ROLLBACK_ALIASES" "$ROLLBACK_APPROVAL"; do
+              [ -n "$value" ] || { echo 'rollback requires digest, aliases, and approval inputs' >&2; exit 1; }
+            done
+            echo "operation=rollback" >> "$GITHUB_OUTPUT"
             echo "dry_run=false" >> "$GITHUB_OUTPUT"
+          elif [ -n "$ROLLBACK_DIGEST" ] || [ -n "$ROLLBACK_ALIASES" ] || [ -n "$ROLLBACK_APPROVAL" ]; then
+            echo 'rollback inputs require rollback=true' >&2
+            exit 1
+          else
+            echo "operation=promote" >> "$GITHUB_OUTPUT"
+            # Live publishing is only reachable from the main branch. A scheduled
+            # run uses the default branch and a dispatch can pick any ref, so both
+            # are forced into dry-run mode off main.
+            if [ "$INPUT_DRY_RUN" = "true" ] || [ "$EVENT_NAME" = "pull_request" ] || [ "$REF" != "refs/heads/main" ]; then
+              echo "dry_run=true" >> "$GITHUB_OUTPUT"
+              echo "forcing dry-run: ref=$REF event=$EVENT_NAME input=$INPUT_DRY_RUN" >&2
+            else
+              echo "dry_run=false" >> "$GITHUB_OUTPUT"
+            fi
           fi
       - name: Validate manifest, tags and promotion logic
         run: |
@@ -138,6 +179,7 @@ jobs:
   build:
     name: Build, test and push ${{ matrix.key }}
     needs: prepare
+    if: ${{ needs.prepare.outputs.operation == 'promote' }}
     permissions:
       contents: read
       packages: write # only used by the push step; skipped in dry-run mode
@@ -330,7 +372,8 @@ jobs:
           DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
           DIGEST: ${{ steps.digest.outputs.digest }}
         run: |
-          python3 .github/scripts/promote-tags.py emit \
+          set -eu
+          set -- \
             --version "$VERSION" \
             --flavor "$FLAVOR" \
             --branch "$BRANCH" \
@@ -340,8 +383,14 @@ jobs:
             --repository "$REGISTRY/$IMAGE_NAME" \
             --digest "$DIGEST" \
             --output "$RUNNER_TEMP/digest.json"
-          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["digest"] or sys.argv[2]=="true"; print(d["key"], d["unique"], d["digest"] or "<fake>")' \
+          if [ "$DRY_RUN" = "true" ]; then
+            set -- "$@" --dry-run
+          fi
+          python3 .github/scripts/promote-tags.py emit "$@"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); dry=sys.argv[2]=="true"; valid=bool(d["digest"]) is not dry and d["dry_run"] is dry; sys.exit(0 if valid else "digest artifact does not match dry-run mode")' \
             "$RUNNER_TEMP/digest.json" "$DRY_RUN"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["key"], d["unique"], d["digest"] or "<fake>")' \
+            "$RUNNER_TEMP/digest.json"
       - name: Upload digest artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -352,7 +401,7 @@ jobs:
   attest:
     name: Attest ${{ matrix.key }}
     needs: [prepare, build]
-    if: ${{ needs.prepare.outputs.dry_run != 'true' && github.ref == 'refs/heads/main' }}
+    if: ${{ needs.prepare.outputs.operation == 'promote' && needs.prepare.outputs.dry_run != 'true' && github.ref == 'refs/heads/main' }}
     permissions:
       contents: read
       id-token: write
@@ -402,12 +451,11 @@ jobs:
       ${{
         always() &&
         needs.prepare.result == 'success' &&
+        needs.prepare.outputs.operation == 'promote' &&
+        needs.prepare.outputs.dry_run != 'true' &&
         needs.build.result == 'success' &&
-        (
-          needs.attest.result == 'success' ||
-          (needs.prepare.outputs.dry_run == 'true' && needs.attest.result == 'skipped')
-        ) &&
-        (needs.prepare.outputs.dry_run == 'true' || github.ref == 'refs/heads/main')
+        needs.attest.result == 'success' &&
+        github.ref == 'refs/heads/main'
       }}
     permissions:
       contents: read
@@ -424,13 +472,10 @@ jobs:
           python-version: '3.12'
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      # A rerun keeps the original github.sha. Without this preflight an old
-      # full run could win the local alias election and move `latest` or a
-      # major alias backward after a newer release was published. Monotonic
-      # registry version checks and an explicit rollback mode are deferred to
-      # issue #19; this check is the only backward-movement guard for now.
+      # This must remain the first guard. A rerun keeps the original
+      # github.sha; an old full run must never reach registry preflight or move
+      # aliases after a newer commit has become main.
       - name: Require promoted commit to be current main head
-        if: ${{ needs.prepare.outputs.dry_run != 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
@@ -448,7 +493,6 @@ jobs:
           fi
           echo "promoted commit matches current main head: $main_sha"
       - name: Log in to GHCR
-        if: ${{ needs.prepare.outputs.dry_run != 'true' && github.ref == 'refs/heads/main' }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
@@ -493,19 +537,185 @@ jobs:
           fi
       - name: Promote aliases from tested digests
         env:
-          DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
           REF: ${{ github.ref }}
         run: |
           set -eu
-          if [ "$DRY_RUN" != "true" ] && [ "$REF" != "refs/heads/main" ]; then
+          if [ "$REF" != "refs/heads/main" ]; then
             echo 'live alias promotion requires refs/heads/main' >&2
             exit 1
           fi
-          set -- \
+          python3 .github/scripts/promote-tags.py promote \
             --digests-dir "$RUNNER_TEMP/digests" \
             --expected-matrix "$RUNNER_TEMP/expected/matrix.json" \
-            --repository "$REGISTRY/$IMAGE_NAME"
-          if [ "$DRY_RUN" = "true" ]; then
-            set -- "$@" --dry-run --fake-digests
+            --repository "$REGISTRY/$IMAGE_NAME" \
+            --record "$RUNNER_TEMP/promotion-record.json"
+      - name: Upload promotion audit record
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: promotion-record-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/promotion-record.json
+          if-no-files-found: error
+
+  # Deliberately separate from the live promoter: this job can never push or
+  # mutate aliases and therefore does not need packages: write.
+  promote-dry-run:
+    name: Validate alias promotion (dry run)
+    needs: [prepare, build, attest]
+    if: >-
+      ${{
+        always() &&
+        needs.prepare.result == 'success' &&
+        needs.prepare.outputs.operation == 'promote' &&
+        needs.prepare.outputs.dry_run == 'true' &&
+        needs.build.result == 'success' &&
+        needs.attest.result == 'skipped'
+      }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+      - name: Download expected matrix
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: publish-matrix-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/expected
+      - name: Download digest artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: digest-*-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/digests
+      - name: Require a complete artifact set for this attempt
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -eu
+          expected="$RUNNER_TEMP/expected/matrix.json"
+          if [ ! -s "$expected" ]; then
+            echo "::error::missing expected matrix artifact publish-matrix-a${ATTEMPT} for attempt ${ATTEMPT}" >&2
+            echo '::error::partial re-runs are not supported: re-run ALL jobs of this workflow (or start a new run) so prepare and every build share the current attempt' >&2
+            exit 1
           fi
-          python3 .github/scripts/promote-tags.py promote "$@"
+          if [ -z "$(find "$RUNNER_TEMP/digests" -name digest.json -print -quit 2>/dev/null)" ]; then
+            echo "::error::no digest artifacts matching digest-*-a${ATTEMPT} for attempt ${ATTEMPT}" >&2
+            echo '::error::partial re-runs are not supported: re-run ALL jobs of this workflow (or start a new run) so prepare and every build share the current attempt' >&2
+            exit 1
+          fi
+      - name: Plan aliases from fake digests
+        run: |
+          set -eu
+          python3 .github/scripts/promote-tags.py promote \
+            --digests-dir "$RUNNER_TEMP/digests" \
+            --expected-matrix "$RUNNER_TEMP/expected/matrix.json" \
+            --repository "$REGISTRY/$IMAGE_NAME" \
+            --dry-run --fake-digests \
+            --record "$RUNNER_TEMP/promotion-record.json"
+      - name: Upload dry-run promotion record
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: promotion-dry-run-record-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/promotion-record.json
+          if-no-files-found: error
+
+  rollback:
+    name: Roll back mutable aliases to an approved digest
+    needs: prepare
+    if: >-
+      ${{
+        needs.prepare.result == 'success' &&
+        needs.prepare.outputs.operation == 'rollback' &&
+        needs.prepare.outputs.dry_run != 'true' &&
+        github.event_name == 'workflow_dispatch' &&
+        github.ref == 'refs/heads/main'
+      }}
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # Keep the current-main check as the first rollback guard too. Rollback
+      # never reuses an old workflow run or its build artifacts.
+      - name: Require rollback commit to be current main head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PROMOTED_SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          main_sha=$(gh api "repos/$REPOSITORY/branches/main" --jq .commit.sha) || {
+            echo '::error::cannot read the current main head via the GitHub API' >&2
+            exit 1
+          }
+          if [ "$PROMOTED_SHA" != "$main_sha" ]; then
+            echo "::error::refusing to roll back from commit $PROMOTED_SHA: current main head is $main_sha" >&2
+            exit 1
+          fi
+          echo "rollback commit matches current main head: $main_sha"
+      - name: Require explicit rollback approval
+        env:
+          ROLLBACK_APPROVAL: ${{ inputs.rollback_approval }}
+        run: |
+          set -eu
+          if [ "$ROLLBACK_APPROVAL" != "ROLLBACK" ]; then
+            echo '::error::rollback requires the literal approval ROLLBACK' >&2
+            exit 1
+          fi
+      - name: Record approved rollback target
+        env:
+          ROLLBACK_DIGEST: ${{ inputs.rollback_digest }}
+          ROLLBACK_ALIASES: ${{ inputs.rollback_aliases }}
+        run: |
+          set -eu
+          {
+            echo '### Approved registry rollback'
+            echo "- Target digest: \`$ROLLBACK_DIGEST\`"
+            echo "- Aliases: \`$ROLLBACK_ALIASES\`"
+            echo "- Actor: \`$GITHUB_ACTOR\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Roll back aliases to the recorded digest
+        env:
+          ROLLBACK_DIGEST: ${{ inputs.rollback_digest }}
+          ROLLBACK_ALIASES: ${{ inputs.rollback_aliases }}
+          ROLLBACK_APPROVAL: ${{ inputs.rollback_approval }}
+        run: |
+          set -eu
+          python3 .github/scripts/promote-tags.py rollback \
+            --repository "$REGISTRY/$IMAGE_NAME" \
+            --target-digest "$ROLLBACK_DIGEST" \
+            --aliases "$ROLLBACK_ALIASES" \
+            --approval "$ROLLBACK_APPROVAL" \
+            --record "$RUNNER_TEMP/rollback-record.json"
+      - name: Upload rollback audit record
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rollback-record-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rollback-record.json
+          if-no-files-found: error
