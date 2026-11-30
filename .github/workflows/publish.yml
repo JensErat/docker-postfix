@@ -24,7 +24,10 @@ name: Publish images
 #      preflight reads every protected registry alias and refuses to move
 #      latest, major, or branch aliases to an older OCI-labelled Postfix version.
 #      Missing version metadata, conflicting platforms, and inspection failures
-#      fail closed. An explicit rollback dispatch is the only backward path.
+#      fail closed. Protected aliases are rechecked immediately before mutation;
+#      audit records track applied/remaining aliases plus retry/compensation
+#      commands for partial failures. An explicit rollback dispatch is the only
+#      backward path.
 #   4. Live work (push/attest/promote/rollback) is gated on refs/heads/main.
 #      Normal publishing anywhere else - including a manual dispatch - resolves
 #      to dry_run=true. Rollback instead refuses off-main or dry-run dispatches.
@@ -555,7 +558,9 @@ jobs:
         with:
           name: promotion-record-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/promotion-record.json
-          if-no-files-found: error
+          # Early guards can refuse before a record exists; do not mask that
+          # primary failure with a secondary missing-artifact error.
+          if-no-files-found: warn
 
   # Deliberately separate from the live promoter: this job can never push or
   # mutate aliases and therefore does not need packages: write.
@@ -626,7 +631,7 @@ jobs:
         with:
           name: promotion-dry-run-record-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/promotion-record.json
-          if-no-files-found: error
+          if-no-files-found: warn
 
   rollback:
     name: Roll back mutable aliases to an approved digest
@@ -718,4 +723,4 @@ jobs:
         with:
           name: rollback-record-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/rollback-record.json
-          if-no-files-found: error
+          if-no-files-found: warn
