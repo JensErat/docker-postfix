@@ -18,7 +18,10 @@ the mail queue and Postfix-owned data on volumes.
   daily schedule, or manual dispatch; live registry writes are gated to `main`.
   Build jobs push immutable run-scoped tags, and a separate job promotes aliases
   only after the whole matrix and attestation pass. Do not assume a registry
-  alias exists until the workflow has completed successfully.
+  alias exists until the workflow has completed successfully. The GHCR package
+  is publicly visible; no registry credentials are needed to pull published
+  digests. Live publishes also create/update per-image GitHub Releases carrying
+  [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Supported releases
 
@@ -303,6 +306,14 @@ source is unchanged and no shim ships in either runtime image.
   succeed. A dry-run dispatch scans the exact local build
   without GHCR credentials or registry writes. Do not assume a registry alias
   exists until the workflow has run successfully on `main`.
+  `publish.yml` validates `CHANGELOG.md` against the parent manifest before
+  building. Scheduled rebuilds use `no-cache` to refresh Debian packages without
+  `apt-get upgrade`, `apt-get dist-upgrade`, or `apt dist-upgrade`; ordinary
+  pushes keep cache. After successful promotion, the `release` job creates or
+  updates GitHub Releases per published standard/dev image, carrying the full
+  changelog, immutable tag, image digest, provenance/SBOM and scan links, and
+  attaching `CHANGELOG.md`, `result.txt`, `sbom.json`, `vuln.json`, and
+  `scan-metadata.json`. Only the `release` job receives `contents: write`.
 
 ## Digest pinning and rollback
 

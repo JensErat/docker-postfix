@@ -6,9 +6,13 @@ test or automation changes. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Users find the changelog at [`CHANGELOG.md`](CHANGELOG.md) in the repository
-root. Entries are committed before image publication. This project does not
-currently copy them into GitHub Releases; registry provenance identifies the
-source commit for each immutable build tag.
+root. Entries are committed before image publication. On live `main` publishes,
+each published standard/dev image also gets a GitHub Release carrying the full
+changelog, image digest, immutable tag, provenance/SBOM and scan links, and
+`CHANGELOG.md`, `result.txt`, `sbom.json`, `vuln.json`, and
+`scan-metadata.json` assets. `publish.yml` validates the changelog against the
+previous manifest before building and after successful matrix/attestation
+promotion creates or updates the release.
 
 ## Maintaining release notes
 
@@ -22,6 +26,10 @@ source commit for each immutable build tag.
   explicit `yes`/`no` security-relevant marking with a summary.
 - CI compares the manifest with the pull-request base. Changing a Postfix
   version without the matching bump block fails `make check`.
+- The publish workflow validates the changelog against the parent commit before
+  building, so a release cannot ship without an entry.
+- Scheduled publishing disables Docker cache to refresh Debian packages without
+  running `apt-get upgrade`, `apt-get dist-upgrade`, or `apt dist-upgrade`.
 
 ## [Unreleased]
 
@@ -30,6 +38,12 @@ source commit for each immutable build tag.
 - README supported-release table validation against the Postfix manifest.
 - Structured changelog validation, including required old/new versions and
   upstream security information for Postfix bumps.
+- Publish-time changelog validation against the parent manifest.
+- Schedule-only cache busting for daily package-security rebuilds.
+- GitHub Releases per published standard/dev image, carrying `CHANGELOG.md`,
+  `result.txt`, `sbom.json`, `vuln.json`, `scan-metadata.json`, image digest,
+  immutable tag, provenance/SBOM and scan links.
+- `scripts/release-notes.py` and release-notes tests.
 
 ### Changed
 

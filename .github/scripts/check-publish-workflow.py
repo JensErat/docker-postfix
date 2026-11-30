@@ -18,6 +18,7 @@ STEP_RE = re.compile(r"(?m)^      - ")
 USES_RE = re.compile(r"(?m)^        uses: ([^\s#]+)")
 PINNED_LOGIN_RE = re.compile(r"docker/login-action@[0-9a-f]{40}")
 PINNED_ATTEST_RE = re.compile(r"actions/attest@[0-9a-f]{40}")
+RELEASE_ASSETS = ("CHANGELOG.md", "result.txt", "sbom.json", "vuln.json", "scan-metadata.json")
 
 
 def require(condition: bool, message: str) -> None:
@@ -53,6 +54,25 @@ def action_ref(step: str) -> str:
 def input_value(step: str, name: str) -> str:
     match = re.search(rf"(?m)^          {re.escape(name)}: (.+)$", step)
     return match.group(1).strip() if match else ""
+
+
+def release_update_create_branches(release: str) -> tuple[str, str]:
+    """Split the release shell `if gh release view ...; then ... else ... fi`."""
+    step = next(
+        (item for item in steps(release) if "Create or update GitHub Release" in item),
+        None,
+    )
+    require(step is not None, "release job must create or update GitHub Releases")
+    run = step.split("run: |", 1)[1]
+    if_at = run.index("if gh release view")
+    then_at = run.index("then\n", if_at) + len("then\n")
+    else_marker = "\n          else\n"
+    fi_marker = "\n          fi"
+    else_at = run.index(else_marker, then_at)
+    fi_at = run.index(fi_marker, else_at + len(else_marker))
+    update_branch = run[then_at:else_at]
+    create_branch = run[else_at + len(else_marker) : fi_at]
+    return update_branch, create_branch
 
 
 def check_workflow(workflow: str) -> None:
@@ -159,6 +179,78 @@ def check_workflow(workflow: str) -> None:
         "live promotion must require successful attestations; dry-run promotion must be separate",
     )
 
+    prepare = job_block(workflow, "prepare")
+    require(
+        "fetch-depth: 2" in prepare,
+        "publish checkout must fetch the parent commit for non-vacuous changelog validation",
+    )
+    require(
+        "python3 scripts/check-changelog.py --base-ref HEAD^" in prepare,
+        "publish must validate CHANGELOG.md against the parent manifest before building",
+    )
+    require(
+        "python3 scripts/release-notes.py --self-test" in prepare,
+        "publish must self-test release-notes generation",
+    )
+
+    build = job_block(workflow, "build")
+    require(
+        "no-cache: ${{ github.event_name == 'schedule' }}" in build,
+        "scheduled rebuilds must disable cache to refresh base-image packages",
+    )
+
+    release = job_block(workflow, "release")
+    require("needs: [prepare, build, attest, promote]" in release, "GitHub Releases must run after promotion")
+    require("    if: >-\n" in release, "GitHub Releases must retain an explicit result gate")
+    release_condition = release.split("    if: >-\n", 1)[1].split("    permissions:\n", 1)[0]
+    normalized_release_condition = " ".join(release_condition.split())
+    expected_release_condition = (
+        "${{ always() && needs.prepare.result == 'success' && "
+        "needs.prepare.outputs.operation == 'promote' && "
+        "needs.prepare.outputs.dry_run != 'true' && "
+        "needs.build.result == 'success' && needs.attest.result == 'success' && "
+        "needs.promote.result == 'success' && github.ref == 'refs/heads/main' }}"
+    )
+    require(
+        normalized_release_condition == expected_release_condition,
+        "GitHub Releases must require successful matrix, attestation, promotion, and non-dry-run main",
+    )
+    require(
+        "    permissions:\n      contents: write\n" in release,
+        "release job must grant contents: write",
+    )
+    release_permissions = release.split("    permissions:\n", 1)[1].split("    strategy:\n", 1)[0]
+    permission_entries = re.findall(
+        r"(?m)^      ([a-z0-9-]+):[ \t]+([a-z0-9-]+)[ \t]*$",
+        release_permissions,
+    )
+    require(
+        len(permission_entries) == 1 and dict(permission_entries) == {"contents": "write"},
+        "release job must grant exactly contents: write and no other permissions",
+    )
+    require("      packages:" not in release, "release job must not grant package access")
+    require("      id-token:" not in release, "release job must not grant id-token access")
+    require("persist-credentials: false" in release, "release checkout must not persist credentials")
+    require("persist-credentials: true" not in release, "release checkout must not persist credentials")
+    require(
+        "name: digest-${{ matrix.key }}-a${{ github.run_attempt }}" in release,
+        "release job must use the current run attempt's digest artifact",
+    )
+    require(
+        "name: scan-${{ matrix.key }}-a${{ github.run_attempt }}" in release,
+        "release job must use the current run attempt's scan artifact",
+    )
+    require("GH_TOKEN: ${{ github.token }}" in release, "release job must authenticate GitHub CLI")
+    require("python3 scripts/release-notes.py" in release, "release job must generate notes from CHANGELOG.md")
+    update_branch, create_branch = release_update_create_branches(release)
+    require("gh release edit" in update_branch, "existing-release branch must update release notes")
+    require("gh release upload" in update_branch, "existing-release branch must upload release assets")
+    require("--clobber" in update_branch, "existing-release branch must replace assets with --clobber")
+    require("gh release create" in create_branch, "new-release branch must create GitHub Releases")
+    for asset in RELEASE_ASSETS:
+        require(asset in update_branch, f"existing-release branch must attach {asset}")
+        require(asset in create_branch, f"new-release branch must attach {asset}")
+
 
 def expect_mutation_failure(workflow: str, name: str, expected_error: str) -> None:
     try:
@@ -193,6 +285,91 @@ def self_test(workflow: str) -> None:
         "unexpected attestation permissions",
     )
 
+    build = job_block(workflow, "build")
+    no_cache = "no-cache: ${{ github.event_name == 'schedule' }}"
+    require(no_cache in build, "scheduled no-cache mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(no_cache, "no-cache: false", 1),
+        "scheduled cache bust removed",
+        "scheduled rebuilds must disable cache",
+    )
+
+    release = job_block(workflow, "release")
+    require("      contents: write\n" in release, "release contents-write mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(release, release.replace("      contents: write\n", "      contents: read\n", 1), 1),
+        "release contents permission weakened",
+        "release job must grant contents: write",
+    )
+
+    overbroad_release = release.replace("      contents: write\n", "      contents: write\n      issues: write\n", 1)
+    require(overbroad_release != release, "over-broad release permission mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(release, overbroad_release, 1),
+        "extra release permission",
+        "release job must grant exactly contents: write",
+    )
+
+    release_with_credentials = release.replace(
+        "persist-credentials: false\n          fetch-depth: 0",
+        "persist-credentials: true\n          fetch-depth: 0",
+        1,
+    )
+    require(release_with_credentials != release, "release credential-persistence mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(release, release_with_credentials, 1),
+        "release credential persistence",
+        "release checkout must not persist credentials",
+    )
+
+    digest_name = "name: digest-${{ matrix.key }}-a${{ github.run_attempt }}"
+    stale_digest_name = "name: digest-${{ matrix.key }}-a1"
+    require(digest_name in release, "digest artifact-name mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(release, release.replace(digest_name, stale_digest_name, 1), 1),
+        "stale digest artifact",
+        "current run attempt's digest artifact",
+    )
+
+    scan_name = "name: scan-${{ matrix.key }}-a${{ github.run_attempt }}"
+    stale_scan_name = "name: scan-${{ matrix.key }}-a1"
+    require(scan_name in release, "scan artifact-name mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(release, release.replace(scan_name, stale_scan_name, 1), 1),
+        "stale scan artifact",
+        "current run attempt's scan artifact",
+    )
+
+    update_branch, create_branch = release_update_create_branches(release)
+    expect_mutation_failure(
+        workflow.replace(update_branch, "", 1),
+        "emptied update path",
+        "existing-release branch",
+    )
+
+    asset = "$scan_dir/scan-metadata.json"
+    require(asset in update_branch, "update-branch asset mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(update_branch, update_branch.replace(asset, "", 1), 1),
+        "existing-release branch missing scan-metadata.json",
+        "existing-release branch must attach scan-metadata.json",
+    )
+
+    require(asset in create_branch, "create-branch asset mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(create_branch, create_branch.replace(asset, "", 1), 1),
+        "new-release branch missing scan-metadata.json",
+        "new-release branch must attach scan-metadata.json",
+    )
+
+    prepare = job_block(workflow, "prepare")
+    require("fetch-depth: 2" in prepare, "fetch-depth mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(prepare, prepare.replace("fetch-depth: 2", "fetch-depth: 1", 1), 1),
+        "non-vacuous changelog checkout weakened",
+        "must fetch the parent commit",
+    )
+
 
 def main() -> int:
     if sys.argv[1:] not in ([], ["--self-test"]):
@@ -209,7 +386,7 @@ def main() -> int:
         return 1
 
     if sys.argv[1:] == ["--self-test"]:
-        print("publish workflow mutation self-test passed (2 regressions rejected)")
+        print("publish workflow mutation self-test passed (12 regressions rejected)")
     else:
         print("publish workflow credential, digest, and promotion checks passed")
     return 0

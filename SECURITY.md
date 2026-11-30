@@ -25,6 +25,9 @@ project.
   at a recorded `sha256`), not by a mutable tag.
 - GitHub Actions and the lint/scan containers used in CI are pinned to commit
   SHAs or image digests, and checkouts use `persist-credentials: false`.
+- Publishing validates `CHANGELOG.md` against the parent manifest before
+  building. Scheduled rebuilds disable cache without `apt-get upgrade`,
+  `apt-get dist-upgrade`, or `apt dist-upgrade`.
 - Publishing installs Trivy `v0.76.2` through a commit-pinned setup action and
   verifies the installed version and linux/amd64 binary checksum. Live scans use
   Trivy's remote image source against the exact pushed `repository@sha256:...`
@@ -97,5 +100,7 @@ manifest and Renovate rules.
   volume ownership, the postdrop caveat, and chroot status.
 - [Tests](tests/README.md) — how the hardened, TLS, and scan checks are run.
 - [Changelog](CHANGELOG.md) — image changes and security-relevant upstream
-  Postfix release information.
+  Postfix release information. Live publishes carry the changelog on GitHub
+  Releases with image digest, provenance/SBOM, scan links, and scan evidence
+  assets (`result.txt`, `sbom.json`, `vuln.json`, `scan-metadata.json`).
 - [README](README.md) — deployment examples and release/pinning guidance.
