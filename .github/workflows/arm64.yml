@@ -1,0 +1,234 @@
+name: Native arm64 validation
+
+# Manual, local-only validation for issue #6. This workflow deliberately has no
+# schedule, pull_request trigger, registry credentials, push output, attestation
+# step, or alias-promotion step. A successful run is evidence for arm64
+# acceptance; it does not publish a combined OCI index or move mutable aliases.
+#
+# Full multi-architecture publication remains gated on stable publishing (#4),
+# promotion safety (#19), fail-closed scanning (#14), and native arm64 results.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arm64-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PLATFORM: linux/arm64
+  DOCKER_DEFAULT_PLATFORM: linux/arm64
+  IMAGE_PREFIX: postfix-arm64-ci
+
+jobs:
+  prepare:
+    name: Prepare native arm64 matrix
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      base_image: ${{ steps.base.outputs.base_image }}
+      source_mirror: ${{ steps.source.outputs.mirror }}
+      source_key_file: ${{ steps.source.outputs.key_file }}
+      source_fingerprint: ${{ steps.source.outputs.fingerprint }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+      - name: Run repository checks
+        run: make check
+      - name: Resolve manifest source build args
+        id: source
+        run: |
+          set -eu
+          mirror=$(python3 scripts/manifest.py source-base-url)
+          key_file=$(python3 scripts/manifest.py source-gpg-key)
+          fingerprint=$(python3 scripts/manifest.py source-gpg-fingerprint)
+          {
+            echo "mirror=$mirror"
+            echo "key_file=$key_file"
+            echo "fingerprint=$fingerprint"
+          } >> "$GITHUB_OUTPUT"
+          for value in "$mirror" "$key_file" "$fingerprint"; do
+            [ -n "$value" ] || { echo 'manifest source build args are empty' >&2; exit 1; }
+          done
+      - name: Verify pinned base is a multi-architecture index
+        id: base
+        run: |
+          set -eu
+          base_image=$(sed -n 's/^BASE_IMAGE ?= //p' Makefile)
+          [ -n "$base_image" ] || { echo 'no BASE_IMAGE in Makefile' >&2; exit 1; }
+          docker buildx imagetools inspect "$base_image" \
+            --format '{{json .Manifest}}' > "$RUNNER_TEMP/base-index.json"
+          python3 - "$base_image" "$RUNNER_TEMP/base-index.json" <<'PY'
+          import json
+          import sys
+
+          reference, path = sys.argv[1:]
+          with open(path, encoding="utf-8") as handle:
+              index = json.load(handle)
+
+          if "@" not in reference:
+              raise SystemExit(f"BASE_IMAGE is not digest-pinned: {reference}")
+          expected_digest = reference.rsplit("@", 1)[-1]
+          if not expected_digest.startswith("sha256:"):
+              raise SystemExit(f"BASE_IMAGE has an invalid digest: {reference}")
+          if index.get("digest") != expected_digest:
+              raise SystemExit(
+                  f"registry digest mismatch: expected {expected_digest}, "
+                  f"got {index.get('digest')}"
+              )
+          if index.get("mediaType") != "application/vnd.oci.image.index.v1+json":
+              raise SystemExit(f"BASE_IMAGE is not an OCI image index: {index.get('mediaType')}")
+
+          manifests = {}
+          for manifest in index.get("manifests", []):
+              platform = manifest.get("platform") or {}
+              if platform.get("os") != "linux":
+                  continue
+              architecture = platform.get("architecture")
+              if architecture in ("amd64", "arm64"):
+                  manifests[architecture] = manifest.get("digest")
+
+          missing = [architecture for architecture in ("amd64", "arm64") if not manifests.get(architecture)]
+          if missing:
+              raise SystemExit(f"BASE_IMAGE lacks required platforms: {', '.join(missing)}")
+          print(f"verified OCI index {expected_digest}")
+          print(f"linux/amd64: {manifests['amd64']}")
+          print(f"linux/arm64: {manifests['arm64']}")
+          PY
+          echo "base_image=$base_image" >> "$GITHUB_OUTPUT"
+      - name: Generate standard and dev matrix
+        id: matrix
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -eu
+          python3 .github/scripts/publish-matrix.py \
+            --run-number "$RUN_NUMBER" \
+            --run-attempt "$RUN_ATTEMPT" \
+            --repository "$IMAGE_PREFIX" > "$RUNNER_TEMP/arm64-matrix.json"
+          jq --arg image_prefix "$IMAGE_PREFIX" \
+            '.include |= map(.image = ($image_prefix + ":" + .version + "-" + .flavor))' \
+            "$RUNNER_TEMP/arm64-matrix.json" > "$RUNNER_TEMP/matrix.json"
+          jq -e '.include | length > 0' "$RUNNER_TEMP/matrix.json" > /dev/null
+          echo "matrix=$(jq -c . "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
+          jq . "$RUNNER_TEMP/matrix.json"
+
+  build:
+    name: Validate ${{ matrix.key }} on native arm64
+    needs: prepare
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+      - name: Require a native arm64 runner
+        run: |
+          set -eu
+          host_arch=$(uname -m)
+          daemon_arch=$(docker info --format '{{.Architecture}}')
+          echo "host architecture: $host_arch"
+          echo "Docker daemon architecture: $daemon_arch"
+          [ "$host_arch" = aarch64 ] || {
+            echo 'native arm64 validation requires an aarch64 host' >&2
+            exit 1
+          }
+          [ "$daemon_arch" = aarch64 ] || {
+            echo 'native arm64 validation requires an aarch64 Docker daemon' >&2
+            exit 1
+          }
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build image locally for arm64
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: ${{ env.PLATFORM }}
+          build-args: |
+            BASE_IMAGE=${{ needs.prepare.outputs.base_image }}
+            POSTFIX_VERSION=${{ matrix.version }}
+            POSTFIX_SHA256=${{ matrix.sha256 }}
+            POSTFIX_MIRROR=${{ needs.prepare.outputs.source_mirror }}
+            POSTFIX_KEY_FILE=${{ needs.prepare.outputs.source_key_file }}
+            POSTFIX_FINGERPRINT=${{ needs.prepare.outputs.source_fingerprint }}
+          load: true
+          tags: ${{ matrix.image }}
+          cache-from: type=gha,scope=arm64-${{ matrix.key }}
+          cache-to: type=gha,mode=max,scope=arm64-${{ matrix.key }}
+      - name: Verify image architecture and Postfix version
+        env:
+          VERSION: ${{ matrix.version }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -eu
+          image_platform=$(docker image inspect "$IMAGE" --format '{{.Os}}/{{.Architecture}}')
+          echo "image platform: $image_platform"
+          [ "$image_platform" = linux/arm64 ]
+          reported=$(docker run --rm "$IMAGE" postconf mail_version | awk '{print $NF}')
+          echo "reported postfix version: $reported (expected $VERSION)"
+          [ "$reported" = "$VERSION" ]
+      - name: End-to-end test
+        env:
+          VERSION: ${{ matrix.version }}
+          IMAGE: ${{ matrix.image }}
+        run: sh scripts/e2e-for-version.sh "$VERSION" "$IMAGE"
+      - name: TLS end-to-end test
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: tests/e2e-tls.sh "$IMAGE"
+      # Advisory until issue #14 installs a pinned scanner and fails closed on
+      # missing tools, malformed output, and policy violations.
+      - name: SBOM and vulnerability scan (advisory, see #14)
+        env:
+          IMAGE: ${{ matrix.image }}
+          SCAN_OUTPUT_DIR: ${{ runner.temp }}/scan
+        run: scripts/scan.sh "$IMAGE"
+      - name: Upload arm64 scan evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: arm64-scan-${{ matrix.key }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/scan/
+          if-no-files-found: warn
+          retention-days: 14
+
+  arm64-success:
+    name: arm64-validation
+    if: always()
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Aggregate native arm64 results
+        env:
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          set -eu
+          echo "prepare: $PREPARE_RESULT"
+          echo "build/E2E/scan matrix: $BUILD_RESULT"
+          if [ "$PREPARE_RESULT" = success ] && [ "$BUILD_RESULT" = success ]; then
+            echo 'native arm64 validation passed; no images were published'
+          else
+            echo 'native arm64 validation did not pass' >&2
+            exit 1
+          fi

@@ -6,8 +6,10 @@ the mail queue and Postfix-owned data on volumes.
 
 ## Current status
 
-- Supported branches are 3.8 through 3.11 for `linux/amd64`; `linux/arm64` is a
-  follow-up target.
+- Supported branches are 3.8 through 3.11 for `linux/amd64`. Opt-in
+  `linux/arm64` build/test plumbing and a manual native validation workflow are
+  available, but full arm64 acceptance and multi-architecture publication remain
+  gated; see [Platforms](docs/platforms.md).
 - Pull-request CI, the daily upstream support audit, and the supported-version
   build matrix are active.
 - Renovate is configured but runs **dry-run only**. It validates the config and
@@ -211,13 +213,24 @@ make test            # check + build + e2e + cancellation + e2e-tls + scan
 make build-all   # every supported release in standard and dev flavors
 make e2e-all     # E2E test of each standard matrix image
 
+# Opt in to another platform; linux/amd64 remains the default.
+make build PLATFORM=linux/arm64 IMAGE=postfix:arm64
+make test  PLATFORM=linux/arm64 IMAGE=postfix:arm64
+
 sh tests/verify-postfix-upgrade.sh  # no-token GPG/checksum fail-closed tests
 ```
 
+`PLATFORM` defaults to `linux/amd64` and is applied to image builds and the
+Docker commands used by E2E, TLS, scan, and matrix-test targets. Cross-platform
+runs on an amd64 host require a working arm64 emulator; native arm64 is preferred
+for acceptance. See [Platforms](docs/platforms.md) for base-image evidence, the
+manual CI workflow, and the remaining publication gates.
+
 `RUN_NUMBER` and `RUN_ATTEMPT` (both default to `1`) feed the tag generator for
-matrix builds; `IMAGE`, `IMAGE_PREFIX`, and `BASE_IMAGE` are overridable in the
-[`Makefile`](Makefile). The E2E scripts accept an image reference directly, for
-example `tests/e2e.sh jenserat/postfix:3.11.8-bootstrap`; optional ports and
+matrix builds; `IMAGE`, `IMAGE_PREFIX`, `BASE_IMAGE`, and `PLATFORM` are
+overridable in the [`Makefile`](Makefile). The E2E scripts accept an image
+reference directly, for example
+`tests/e2e.sh jenserat/postfix:3.11.8-bootstrap`; optional ports and
 dev-image inputs are listed in [`tests/README.md`](tests/README.md). Tests use
 throwaway containers and volumes, never `--privileged`, host mounts, or the
 Docker socket.
@@ -234,6 +247,11 @@ source is unchanged and no shim ships in either runtime image.
   `runtime` Docker target and `dev` to the `dev` target. It uses no secrets, so
   fork PRs run the full suite. A single `ci-success` job aggregates all five
   required job results.
+- **Native arm64 validation** is manual-only in
+  `.github/workflows/arm64.yml`. It builds both flavors for every supported
+  release on `ubuntu-24.04-arm`, runs E2E and TLS tests, and collects advisory
+  scan output. It has no registry-write permissions and never publishes or
+  promotes aliases.
 - **Upstream audit** runs daily, read-only, and alerts when a supported branch
   disappears from upstream's stable/supported sections. It never edits the
   manifest.
