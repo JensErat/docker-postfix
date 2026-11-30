@@ -229,10 +229,11 @@ source is unchanged and no shim ships in either runtime image.
 ## Automation and release status
 
 - **PR CI** runs a Conventional Commit title check, static checks (`make check`,
-  actionlint, shellcheck, hadolint), `make test`, and the manifest-derived build
-  matrix. The reusable build job maps `standard` to the `runtime` Docker target
-  and `dev` to the `dev` target. It uses no secrets, so fork PRs run the full
-  suite. A single `ci-success` job aggregates results for the required check.
+  actionlint, shellcheck, hadolint), `make test`, and full manifest-derived
+  standard and dev build matrices. The reusable build job maps `standard` to the
+  `runtime` Docker target and `dev` to the `dev` target. It uses no secrets, so
+  fork PRs run the full suite. A single `ci-success` job aggregates all five
+  required job results.
 - **Upstream audit** runs daily, read-only, and alerts when a supported branch
   disappears from upstream's stable/supported sections. It never edits the
   manifest.

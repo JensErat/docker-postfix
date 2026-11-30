@@ -108,8 +108,8 @@
 
     {
       // `allowedCommands` is global-only, so it cannot be set in this repository
-      // config. The dry-run workflow passes this exact anchored allowlist entry:
-      //   ^sh \.github/scripts/verify-postfix-upgrade\.sh [0-9]+\.[0-9]+\.[0-9]+ versions/postfix\.json$
+      // config. The dry-run workflow supplies the regex; `make check` extracts
+      // both values and proves the resolved command matches with re.fullmatch.
       // The runner must provide sh, curl, gnupg, python3 and sha256sum. The
       // script verifies the pinned upstream signer and writes the checksum only
       // after verification succeeds. See docs/renovate.md for external setup.
