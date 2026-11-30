@@ -102,7 +102,7 @@ jobs:
       source_fingerprint: ${{ steps.source.outputs.fingerprint }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
       - name: Set up Python
@@ -180,7 +180,7 @@ jobs:
           echo "matrix=$(jq -c . "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
           jq . "$RUNNER_TEMP/matrix.json"
       - name: Publish expected matrix artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: publish-matrix-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/matrix.json
@@ -199,7 +199,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
       - name: Set up Python
@@ -270,7 +270,7 @@ jobs:
       - name: Build candidate image (live push)
         id: build_push
         if: ${{ needs.prepare.outputs.dry_run != 'true' && github.ref == 'refs/heads/main' }}
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
         with:
           context: .
           target: ${{ matrix.target }}
@@ -289,7 +289,7 @@ jobs:
       - name: Build candidate image (offline dry run)
         id: build_local
         if: ${{ needs.prepare.outputs.dry_run == 'true' }}
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
         with:
           context: .
           target: ${{ matrix.target }}
@@ -384,7 +384,7 @@ jobs:
       # binds reports to the scanned digest; result.txt records report-only CVEs.
       - name: Upload scan artifacts
         if: ${{ always() && !cancelled() && steps.scan.outcome != 'skipped' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: scan-${{ matrix.key }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/scan/
@@ -422,7 +422,7 @@ jobs:
           python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["key"], d["unique"], d["digest"] or "<fake>")' \
             "$RUNNER_TEMP/digest.json"
       - name: Upload digest artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: digest-${{ matrix.key }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/digest.json
@@ -452,7 +452,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Download digest artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: digest-${{ matrix.key }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/digest
@@ -493,7 +493,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
       - name: Set up Python
@@ -533,13 +533,13 @@ jobs:
       # download action's generic failure.
       - name: Download expected matrix
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: publish-matrix-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/expected
       - name: Download digest artifacts
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           pattern: digest-*-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/digests
@@ -581,7 +581,7 @@ jobs:
             --record "$RUNNER_TEMP/promotion-record.json"
       - name: Upload promotion audit record
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: promotion-record-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/promotion-record.json
@@ -608,7 +608,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
       - name: Set up Python
@@ -617,13 +617,13 @@ jobs:
           python-version: '3.12'
       - name: Download expected matrix
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: publish-matrix-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/expected
       - name: Download digest artifacts
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           pattern: digest-*-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/digests
@@ -654,7 +654,7 @@ jobs:
             --record "$RUNNER_TEMP/promotion-record.json"
       - name: Upload dry-run promotion record
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: promotion-dry-run-record-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/promotion-record.json
@@ -677,7 +677,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
       - name: Set up Python
@@ -746,7 +746,7 @@ jobs:
             --record "$RUNNER_TEMP/rollback-record.json"
       - name: Upload rollback audit record
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: rollback-record-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/rollback-record.json
