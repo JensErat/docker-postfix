@@ -19,8 +19,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import manifest as manifest_module  # noqa: E402
 import tags as tags_module  # noqa: E402
-
-TARGETS = {"standard": "runtime", "dev": "dev"}
+from flavor_targets import TARGETS  # noqa: E402
 
 
 def version_key(version: str) -> tuple[int, ...]:
@@ -63,6 +62,10 @@ def build_matrix(run_number: int, run_attempt: int, repository: str) -> dict:
 
 
 def self_test() -> None:
+    expected_targets = {"standard": "runtime", "dev": "dev"}
+    if TARGETS != expected_targets:
+        raise ValueError(f"unexpected flavor targets: {TARGETS!r}")
+
     matrix = build_matrix(42, 1, "ghcr.io/jenserat/docker-postfix")
     keys = [entry["key"] for entry in matrix["include"]]
     assert len(keys) == len(set(keys))

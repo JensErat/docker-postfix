@@ -54,7 +54,7 @@ jobs:
           koalaman/shellcheck-alpine@sha256:7c6a5115899d99323b22fc84b29e924aef5b6fa985612e450a8c356969ebb577
           shellcheck scripts/fetch-postfix.sh scripts/docker-entrypoint.sh
           scripts/e2e-for-version.sh scripts/scan.sh tests/e2e.sh tests/e2e-tls.sh
-          .github/scripts/verify-postfix-upgrade.sh
+          tests/verify-postfix-upgrade.sh .github/scripts/verify-postfix-upgrade.sh
       # Best-practice warnings (unpinned apt packages, variable FROM) are
       # advisory for the bootstrap image; only hadolint errors fail the job.
       - name: hadolint (pinned container)

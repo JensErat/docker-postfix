@@ -13,8 +13,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+from flavor_targets import TARGETS
+
 ROOT = Path(__file__).resolve().parents[2]
-TARGETS = {"standard": "runtime", "dev": "dev"}
 
 
 def supported_releases() -> list[dict]:
@@ -51,8 +52,12 @@ def build_matrix(releases: list[dict], flavor: str, image_prefix: str) -> dict:
 
 
 def self_test() -> int:
+    expected_targets = {"standard": "runtime", "dev": "dev"}
+    if TARGETS != expected_targets:
+        raise ValueError(f"unexpected flavor targets: {TARGETS!r}")
+
     releases = [{"version": "3.11.8", "branch": "3.11", "sha256": "a" * 64}]
-    for flavor, target in TARGETS.items():
+    for flavor, target in expected_targets.items():
         matrix = build_matrix(releases, flavor, "postfix-ci")
         expected = {
             "version": "3.11.8",
