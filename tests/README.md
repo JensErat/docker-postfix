@@ -21,6 +21,7 @@ From the repository root:
 make e2e                                  # tests/e2e.sh against $(IMAGE)
 make e2e-cancellation                     # cancellation cleanup proof against $(IMAGE)
 tests/e2e.sh jenserat/postfix:3.11.8-bootstrap
+E2E_ONLY=stop-during-delivery tests/e2e.sh jenserat/postfix:3.11.8-bootstrap
 tests/e2e-tls.sh jenserat/postfix:3.11.8-bootstrap
 tests/e2e-cancellation.py jenserat/postfix:3.11.8-bootstrap
 scripts/scan.sh jenserat/postfix:3.11.8-bootstrap
@@ -55,6 +56,11 @@ Optional inputs:
 | `POSTFIX_START_TIMEOUT` | `tests/e2e.sh` | seconds allowed for `postfix status` after container start/restart (default 30) |
 | `STDOUT_PROOF_START_TIMEOUT` | `tests/e2e.sh` | seconds allowed for the daemon-start line to reach stdout (default 30) |
 | `STDOUT_PROOF_STOP_TIMEOUT` | `tests/e2e.sh` | seconds allowed for orderly termination of the stdout-proof container (default 15) |
+| `E2E_ONLY` | `tests/e2e.sh` | `all` (default) or `stop-during-delivery` to run only the shutdown lifecycle regression |
+| `STOP_DELIVERY_SINK_PORT` / `STOP_DELIVERY_SMTP_PORT` | `tests/e2e.sh` | host ports for the delayed-sink shutdown case (defaults 2549 / 2550) |
+| `STOP_DELIVERY_SINK_HOLD_TIMEOUT` | `tests/e2e.sh` | maximum seconds the sink withholds its final SMTP response (default 60) |
+| `STOP_DELIVERY_START_TIMEOUT` | `tests/e2e.sh` | seconds allowed for the group fixture and in-flight delivery marker (default 30) |
+| `STOP_DELIVERY_TIMEOUT` | `tests/e2e.sh` | overall shutdown lifecycle deadline; Docker gets five seconds less (default 30) |
 | `TLS_SMTP_PORT` / `TLS_ENCRYPT_PORT` | `tests/e2e-tls.sh` | host ports for TLS tests (defaults 2546 / 2547) |
 | `IMAGE` | `scripts/scan.sh` | default scan target when no argument is given |
 | `SCAN_OUTPUT_DIR` | `scripts/scan.sh` | where SBOM and scan JSON are written |
@@ -94,6 +100,14 @@ those signals to the child process group before its own cleanup runs.
   kill, missing orderly-stop log or stderr leak fails the phase;
 - graceful SIGTERM shutdown via `docker stop --time 10`, asserting a handled
   exit state (not 137/SIGKILL, not OOM-killed) and the orderly-stop log line;
+- SIGTERM during an in-flight delivery to a deliberately delayed SMTP sink. A
+  test-only Postfix service joins the master process group and ignores TERM, so
+  the test can observe the master stop while PID 1 remains alive. The fixture
+  is then released and records any other live group members before it exits.
+  The phase fails on premature container exit, a missing fixture-completion
+  marker, any remaining live group member, forced Postfix shutdown, OOM, or a
+  137/SIGKILL container exit. Run it alone with
+  `E2E_ONLY=stop-during-delivery tests/e2e.sh <image-ref>`;
 - queued-mail persistence: with the sink unavailable a uniquely addressed
   message is queued, Postfix is stopped, then restarted on the same queue/data
   volumes with a working sink; a bounded `postqueue -f` retry must deliver the

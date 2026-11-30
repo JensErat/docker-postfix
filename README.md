@@ -183,10 +183,14 @@ reload it with `docker exec postfix postfix reload`.
   explicitly mounted `master.cf`.
 - Logs go to stdout through `maillog_file = /dev/stdout`; use `docker logs` and
   do not expect a log file inside the container.
-- The entrypoint traps `TERM` and `INT` and calls `postfix stop`. Use
-  `docker stop --time 10` (or Compose `stop_grace_period`); the E2E test asserts
-  a handled shutdown rather than a SIGKILL and checks the
-  `stopping the Postfix mail system` log line. Reusing the same queue/data
+- The entrypoint installs `TERM`/`INT` handlers before preflight, honors TERM
+  that arrives during startup, and calls `postfix stop`. It keeps PID 1 alive
+  until both the foreground wrapper and the master's complete process group
+  have exited, so namespace teardown cannot cut down remaining Postfix workers.
+  Use `docker stop --time 10` (or Compose `stop_grace_period`); the E2E test
+  asserts a handled shutdown rather than a SIGKILL, checks the
+  `stopping the Postfix mail system` log line, and exercises SIGTERM while a
+  delayed SMTP sink holds a delivery in flight. Reusing the same queue/data
   volumes after a restart preserves mail.
 
 ## Local build and test
