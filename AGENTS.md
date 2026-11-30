@@ -36,6 +36,7 @@ builds and tests. See `docs/platforms.md` for the remaining acceptance gates.
 - `tests/verify-postfix-upgrade.sh` — no-token GPG/checksum fail-closed test
 - `docs/renovate.md` — Renovate permissions, allowlist, and external setup
 - `scripts/docker-entrypoint.sh` — foreground runtime entrypoint
+- `scripts/scan.sh` / `scripts/scan.py` — fail-closed SBOM and vulnerability gate
 - `config/` — Postfix configuration mounted into the image
 - `tests/` — end-to-end harness and SMTP sink
 - `.github/workflows/arm64.yml` — manual native arm64 build/E2E validation; no publication
@@ -66,6 +67,9 @@ Do not change these interfaces without updating tests and documentation:
 - Keep Renovate dry-run until live-update safety gates pass. Request explicit
   least-privilege App token permissions and allow only the exact checksum
   updater command; see `docs/renovate.md` for external setup.
+- Publishing scans must use pinned Trivy against the exact pushed digest. Missing
+  scanners, execution/schema failures, unknown severities, and HIGH/CRITICAL
+  findings fail closed; per-matrix reports must retain the scanned reference.
 - Do not install a distro Postfix package. Build from upstream source.
 - Do not run Postfix as a non-root container user; the upstream master starts privileged and drops privileges for workers.
 - Do not use `--privileged`, host mounts, or the Docker socket.

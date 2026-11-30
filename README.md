@@ -198,8 +198,11 @@ reload it with `docker exec postfix postfix reload`.
 ## Local build and test
 
 Requirements: Docker with BuildKit, `make`, Python 3, and `sh`. The no-token
-updater test also needs GnuPG (`gpg` and `gpgconf`). Scanner tools (`syft`,
-`trivy`, `grype`) are optional; scanning skips cleanly when absent.
+updater test also needs GnuPG (`gpg` and `gpgconf`). `make scan` and
+`make test` also require Trivy on `PATH`; a missing scanner fails closed. The
+publishing and PR-CI workflows install Trivy `v0.76.2` from a commit-pinned
+setup action and verify its linux/amd64 binary checksum. Set `TRIVY_VERSION` and
+`TRIVY_SHA256` to the workflow values to enforce the same scanner locally.
 
 ```sh
 make check       # manifest, tag, shell, and Python validation
@@ -207,7 +210,7 @@ make build       # standard image for the newest supported release
 make e2e             # SMTP end-to-end test of $(IMAGE)
 make e2e-cancellation # INT/TERM cleanup proof against $(IMAGE)
 make e2e-tls         # STARTTLS and mandatory-encryption tests
-make scan            # SBOM and vulnerability scan (CRITICAL findings fail)
+make scan            # SBOM and vulnerability scan (HIGH/CRITICAL findings fail)
 make test            # check + build + e2e + cancellation + e2e-tls + scan
 
 make build-all   # every supported release in standard and dev flavors
@@ -269,9 +272,14 @@ source is unchanged and no shim ships in either runtime image.
   with `ci-success` required.
 - **Publishing to GHCR** is implemented in `.github/workflows/publish.yml` but
   triggers only on `main`, a daily schedule, or manual dispatch. Each build job
-  pushes one immutable run-scoped tag; `promote-tags.py` moves aliases only after
-  every matrix job and the attestation job succeed. A dry-run dispatch builds and
-  validates everything without registry writes. Do not assume a registry alias
+  pushes one immutable run-scoped tag. Pinned Trivy then scans that exact
+  `repository@sha256:...` reference from the registry; live scans never fall back
+  to a local image. Missing scanners, scanner errors, malformed reports, unknown
+  severities, and HIGH or CRITICAL findings fail the matrix job. MEDIUM, LOW, and
+  UNKNOWN findings are reported but do not block, and unfixed findings are not
+  excluded. `promote-tags.py` moves aliases only after every matrix scan/test job
+  and the attestation job succeed. A dry-run dispatch scans the exact local build
+  without GHCR credentials or registry writes. Do not assume a registry alias
   exists until the workflow has run successfully on `main`.
 
 ## Digest pinning and rollback
@@ -280,8 +288,12 @@ Immutable build tags identify a specific CI run; mutable aliases move. For
 production, pin by digest (`repository@sha256:...`) rather than by alias. Once a
 registry image is available, read its digest from the registry (for example
 with `docker buildx imagetools inspect <reference>`), record it alongside the
-Postfix version, and deploy that exact reference. Treat the SBOM and scan
-artifacts from `scripts/scan.sh` as part of the release record.
+Postfix version, and deploy that exact reference. Each publish matrix entry
+uploads `scan-<matrix-key>-a<attempt>` containing `sbom.json`, `vuln.json`,
+`result.txt`, scanner logs, and `scan-metadata.json`. The metadata records the
+exact image reference, scanner version, severity policy, counts, and gate status;
+artifacts are retained for 90 days. Treat these artifacts as part of the release
+record and archive them with the digest if longer retention is required.
 
 To roll back, redeploy a previously recorded digest or immutable build tag. Do
 not invent a checksum: [`versions/postfix.json`](versions/postfix.json) records
