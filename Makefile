@@ -53,6 +53,25 @@ check:
 		.github/scripts/verify-postfix-upgrade.sh; do \
 		sh -n "$$script"; \
 	done
+	@set -eu; \
+	platform=linux/arm64; \
+	for target in build build-all; do \
+		case "$$target" in build) expected=1 ;; build-all) expected=2 ;; esac; \
+		count=$$($(MAKE) --no-print-directory -n "$$target" PLATFORM="$$platform" \
+			| grep -c -- "--platform \"$$platform\""); \
+		[ "$$count" -eq "$$expected" ] || { \
+			echo "platform check: $$target emitted $$count platform flags, expected $$expected" >&2; \
+			exit 1; \
+		}; \
+	done; \
+	for target in e2e e2e-tls scan e2e-all; do \
+		$(MAKE) --no-print-directory -n "$$target" PLATFORM="$$platform" \
+			| grep -q -- "DOCKER_DEFAULT_PLATFORM=\"$$platform\"" || { \
+			echo "platform check: $$target does not set DOCKER_DEFAULT_PLATFORM" >&2; \
+			exit 1; \
+		}; \
+	done; \
+	echo "platform plumbing checks passed"
 
 build:
 	DOCKER_BUILDKIT=1 docker build \

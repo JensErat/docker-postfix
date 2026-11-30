@@ -19,6 +19,8 @@ make test            # all of the above, serially
 ```
 
 Use `docker buildx` for publishing work. Use plain `make build` for local iteration.
+`PLATFORM` defaults to `linux/amd64`; override it for native or emulated arm64
+builds and tests. See `docs/platforms.md` for the remaining acceptance gates.
 
 ## Repository map
 
@@ -36,6 +38,8 @@ Use `docker buildx` for publishing work. Use plain `make build` for local iterat
 - `scripts/docker-entrypoint.sh` — foreground runtime entrypoint
 - `config/` — Postfix configuration mounted into the image
 - `tests/` — end-to-end harness and SMTP sink
+- `.github/workflows/arm64.yml` — manual native arm64 build/E2E validation; no publication
+- `docs/platforms.md` — platform configuration, base-index evidence, and release gates
 - `LICENSE` — upstream dual-license text
 - `NOTICE` — attribution and source-availability notice
 
