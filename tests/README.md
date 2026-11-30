@@ -100,14 +100,17 @@ those signals to the child process group before its own cleanup runs.
   kill, missing orderly-stop log or stderr leak fails the phase;
 - graceful SIGTERM shutdown via `docker stop --time 10`, asserting a handled
   exit state (not 137/SIGKILL, not OOM-killed) and the orderly-stop log line;
-- SIGTERM during an in-flight delivery to a deliberately delayed SMTP sink. A
-  test-only Postfix service joins the master process group and ignores TERM, so
-  the test can observe the master stop while PID 1 remains alive. The fixture
-  is then released and records any other live group members before it exits.
-  The phase fails on premature container exit, a missing fixture-completion
-  marker, any remaining live group member, forced Postfix shutdown, OOM, or a
-  137/SIGKILL container exit. Run it alone with
-  `E2E_ONLY=stop-during-delivery tests/e2e.sh <image-ref>`;
+- SIGTERM during an in-flight delivery to a deliberately delayed SMTP sink.
+  Two test-only Postfix services join the master process group and ignore TERM,
+  so the test can observe the master stop while PID 1 remains alive. After
+  release, the fixture derives its PGID from its own `/proc/<pid>/stat` field 5
+  and polls until no other non-zombie group member remains before writing
+  `fixture.done`. The second, lingering service proves this is non-vacuous:
+  the fixture must observe that live peer and must not write `fixture.done`
+  until the peer is explicitly released. The phase fails on premature
+  container exit, missing peer/fixture evidence, early fixture completion,
+  forced Postfix shutdown, OOM, or a 137/SIGKILL container exit. Run it alone
+  with `E2E_ONLY=stop-during-delivery tests/e2e.sh <image-ref>`;
 - queued-mail persistence: with the sink unavailable a uniquely addressed
   message is queued, Postfix is stopped, then restarted on the same queue/data
   volumes with a working sink; a bounded `postqueue -f` retry must deliver the

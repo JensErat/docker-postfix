@@ -503,10 +503,10 @@ stop_during_delivery() {
     cp config/master.cf "$stop_delivery_dir/config/master.cf"
     sed -i "s|^relayhost = .*|relayhost = [host.docker.internal]:$stop_delivery_sink_port|" "$stop_delivery_dir/config/main.cf"
 
-    # A real Postfix child that deliberately ignores TERM makes premature
-    # namespace teardown deterministic. It joins the master's process group,
-    # records any other live group members before exiting, and is released only
-    # after the test has observed the master stop while PID 1 remains alive.
+    # Two real Postfix children deliberately ignore TERM, making premature
+    # namespace teardown deterministic. After release, the fixture derives its
+    # actual PGID from /proc and waits for every other non-zombie group member
+    # to exit. The lingering peer proves fixture.done cannot be written early.
     cat > "$stop_delivery_dir/fixture.sh" <<'EOF_STOP_FIXTURE'
 #!/bin/sh
 set -eu
@@ -515,25 +515,50 @@ queue=/var/spool/postfix
 control=/tmp/stop-delivery-control
 trap '' HUP INT QUIT TERM PIPE
 printf '%s\n' "$$" > "$queue/stop-delivery-fixture.pid"
+read -r self_pid self_comm self_state self_ppid self_pgid _ < "/proc/$$/stat"
+printf '%s\n' "$self_pgid" > "$queue/stop-delivery-fixture.pgid"
 while [ ! -f "$control/fixture-release" ]; do
     sleep 0.05
 done
-for stat in /proc/[0-9]*/stat; do
-    [ -r "$stat" ] || continue
-    read -r fixture_pid fixture_comm fixture_state fixture_ppid fixture_pgid _ < "$stat" || continue
-    [ "$fixture_pgid" = "$$" ] || continue
-    [ "$fixture_pid" = "$$" ] && continue
-    case "$fixture_state" in
-        Z|X) continue ;;
-    esac
-    printf '%s %s\n' "$fixture_pid" "$fixture_comm" >> "$queue/stop-delivery-orphans.txt"
+while :; do
+    group_busy=0
+    for stat in /proc/[0-9]*/stat; do
+        [ -r "$stat" ] || continue
+        read -r fixture_pid fixture_comm fixture_state fixture_ppid fixture_pgid _ < "$stat" || continue
+        [ "$fixture_pgid" = "$self_pgid" ] || continue
+        [ "$fixture_pid" = "$$" ] && continue
+        case "$fixture_state" in
+            Z|X) continue ;;
+        esac
+        group_busy=1
+        : > "$queue/stop-delivery-fixture.waiting"
+        break
+    done
+    if [ "$group_busy" -eq 0 ]; then
+        break
+    fi
+    sleep 0.05
 done
 : > "$queue/stop-delivery-fixture.done"
 EOF_STOP_FIXTURE
-    chmod 0755 "$stop_delivery_dir/fixture.sh"
+    cat > "$stop_delivery_dir/linger.sh" <<'EOF_STOP_LINGER'
+#!/bin/sh
+set -eu
+umask 022
+queue=/var/spool/postfix
+control=/tmp/stop-delivery-control
+trap '' HUP INT QUIT TERM PIPE
+printf '%s\n' "$$" > "$queue/stop-delivery-linger.pid"
+while [ ! -f "$control/linger-release" ]; do
+    sleep 0.05
+done
+: > "$queue/stop-delivery-linger.done"
+EOF_STOP_LINGER
+    chmod 0755 "$stop_delivery_dir/fixture.sh" "$stop_delivery_dir/linger.sh"
     cat >> "$stop_delivery_dir/config/master.cf" <<'EOF_STOP_MASTER'
 
 stop-delivery-fixture unix n n n 1 1 stop-delivery-fixture
+stop-delivery-linger unix n n n 1 1 stop-delivery-linger
 EOF_STOP_MASTER
 
     docker run --rm \
@@ -635,6 +660,7 @@ PY_WAIT_STOP_DELIVERY
         --volume "$stop_delivery_dir/config/main.cf:/etc/postfix/main.cf:ro" \
         --volume "$stop_delivery_dir/config/master.cf:/etc/postfix/master.cf:ro" \
         --volume "$stop_delivery_dir/fixture.sh:/usr/libexec/postfix/stop-delivery-fixture:ro" \
+        --volume "$stop_delivery_dir/linger.sh:/usr/libexec/postfix/stop-delivery-linger:ro" \
         --volume "$stop_delivery_dir/control:/tmp/stop-delivery-control" \
         --volume "$stop_delivery_dir/queue:/var/spool/postfix" \
         --volume "$stop_delivery_dir/data:/var/lib/postfix" \
@@ -655,9 +681,13 @@ container, control, smtp_port, start_timeout, stop_timeout = (
 )
 queue = control / "queue"
 fixture_pid_path = queue / "stop-delivery-fixture.pid"
+fixture_pgid_path = queue / "stop-delivery-fixture.pgid"
+fixture_waiting = queue / "stop-delivery-fixture.waiting"
 fixture_done = queue / "stop-delivery-fixture.done"
-fixture_orphans = queue / "stop-delivery-orphans.txt"
 fixture_release = control / "control" / "fixture-release"
+linger_pid_path = queue / "stop-delivery-linger.pid"
+linger_done = queue / "stop-delivery-linger.done"
+linger_release = control / "control" / "linger-release"
 sink_release = control / "sink-release"
 stop_process = None
 
@@ -708,15 +738,25 @@ done
 
 try:
     wait_for(fixture_pid_path.exists, start_timeout, "the Postfix group fixture")
+    wait_for(linger_pid_path.exists, start_timeout, "the lingering group member")
+    wait_for(fixture_pgid_path.exists, start_timeout, "the fixture PGID evidence")
     fixture_pid = int(fixture_pid_path.read_text().strip())
+    linger_pid = int(linger_pid_path.read_text().strip())
+    fixture_pgid = int(fixture_pgid_path.read_text().strip())
     master_pid = int(require([
         "docker", "exec", container, "cat", "/var/spool/postfix/pid/master.pid",
     ]).strip())
     rows = process_rows()
-    if fixture_pid not in rows or rows[fixture_pid][0] != master_pid:
+    for label, pid in (("fixture", fixture_pid), ("lingering member", linger_pid)):
+        if pid not in rows or rows[pid][0] != master_pid:
+            raise RuntimeError(
+                "%s is not in the master process group: pid=%s rows=%r"
+                % (label, pid, rows)
+            )
+    if fixture_pgid != master_pid:
         raise RuntimeError(
-            "fixture is not in the master process group: pid=%s rows=%r"
-            % (fixture_pid, rows)
+            "fixture /proc PGID %s does not match master PGID %s"
+            % (fixture_pgid, master_pid)
         )
 
     message = (
@@ -765,14 +805,32 @@ try:
             "delayed process group was released"
         )
     rows = process_rows()
-    if fixture_pid not in rows or rows[fixture_pid][0] != master_pid:
-        raise RuntimeError(
-            "PID 1 exited or the delayed group member vanished before release: %r"
-            % rows
-        )
+    for label, pid in (("fixture", fixture_pid), ("lingering member", linger_pid)):
+        if pid not in rows or rows[pid][0] != master_pid:
+            raise RuntimeError(
+                "PID 1 exited or the %s vanished before release: %r"
+                % (label, rows)
+            )
 
     fixture_release.touch()
     sink_release.touch()
+    remaining = max(1.0, deadline - time.monotonic())
+    wait_for(
+        fixture_waiting.exists,
+        min(5.0, remaining),
+        "the fixture to observe the lingering non-zombie group member",
+    )
+    if fixture_done.exists():
+        raise RuntimeError(
+            "fixture declared completion while a live process-group peer remained"
+        )
+    rows = process_rows()
+    if linger_pid not in rows or rows[linger_pid][0] != fixture_pgid:
+        raise RuntimeError(
+            "lingering process-group peer vanished before its release: %r" % rows
+        )
+
+    linger_release.touch()
     remaining = max(1.0, deadline - time.monotonic())
     stop_output, _ = stop_process.communicate(timeout=remaining)
     if stop_process.returncode != 0:
@@ -797,18 +855,20 @@ try:
         raise RuntimeError("Postfix escalated shutdown to force")
     if not fixture_done.exists():
         raise RuntimeError("delayed group fixture did not finish before teardown")
-    orphans = fixture_orphans.read_text() if fixture_orphans.exists() else ""
-    if orphans.strip():
-        raise RuntimeError("live Postfix-group members remained: " + orphans.strip())
+    if not linger_done.exists():
+        raise RuntimeError("lingering process-group peer did not finish cleanly")
 
     print(
-        "stop-during-delivery passed (master stopped while PID 1 supervised "
-        "PGID %s; no live group members; exit %s)"
-        % (master_pid, exit_code)
+        "stop-during-delivery passed (fixture observed a live PGID %s peer, "
+        "waited for the group to empty, and exited %s)"
+        % (fixture_pgid, exit_code)
     )
 except Exception as error:
     print("stop-during-delivery failed: %s" % error, file=sys.stderr)
-    for evidence in (fixture_pid_path, fixture_done, fixture_orphans, fixture_release):
+    for evidence in (
+        fixture_pid_path, fixture_pgid_path, fixture_waiting, fixture_done,
+        linger_pid_path, linger_done, fixture_release, linger_release,
+    ):
         if evidence.exists():
             print("%s: %r" % (evidence.name, evidence.read_text()), file=sys.stderr)
     try:
@@ -825,6 +885,7 @@ except Exception as error:
     raise SystemExit(1)
 finally:
     fixture_release.touch()
+    linger_release.touch()
     sink_release.touch()
     if stop_process is not None and stop_process.poll() is None:
         stop_process.kill()
