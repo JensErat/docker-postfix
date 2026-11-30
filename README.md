@@ -197,10 +197,11 @@ Requirements: Docker with BuildKit, `make`, Python 3, and `sh`. Scanner tools
 ```sh
 make check       # manifest, tag, shell, and Python validation
 make build       # standard image for the newest supported release
-make e2e         # SMTP end-to-end test of $(IMAGE)
-make e2e-tls     # STARTTLS and mandatory-encryption tests
-make scan        # SBOM and vulnerability scan (CRITICAL findings fail)
-make test        # check + build + e2e + e2e-tls + scan
+make e2e             # SMTP end-to-end test of $(IMAGE)
+make e2e-cancellation # INT/TERM cleanup proof against $(IMAGE)
+make e2e-tls         # STARTTLS and mandatory-encryption tests
+make scan            # SBOM and vulnerability scan (CRITICAL findings fail)
+make test            # check + build + e2e + cancellation + e2e-tls + scan
 
 make build-all   # every supported release in standard and dev flavors
 make e2e-all     # E2E test of each standard matrix image

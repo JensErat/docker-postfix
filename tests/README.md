@@ -19,11 +19,17 @@ From the repository root:
 
 ```sh
 make e2e                                  # tests/e2e.sh against $(IMAGE)
+make e2e-cancellation                     # cancellation cleanup proof against $(IMAGE)
 tests/e2e.sh jenserat/postfix:3.11.8-bootstrap
 tests/e2e-tls.sh jenserat/postfix:3.11.8-bootstrap
 tests/e2e-cancellation.py jenserat/postfix:3.11.8-bootstrap
 scripts/scan.sh jenserat/postfix:3.11.8-bootstrap
 ```
+
+`make test` runs `check`, `build`, `e2e`, `e2e-cancellation`, `e2e-tls`, and
+`scan` serially. The cancellation proof therefore runs against the freshly built
+`$(IMAGE)` in the PR CI golden path. The standalone `make e2e-cancellation`
+target assumes that image already exists.
 
 The cancellation check interrupts the standard harness with SIGTERM, the
 per-version wrapper with SIGINT, and the TLS harness with SIGTERM after a real
