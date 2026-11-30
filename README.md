@@ -312,7 +312,8 @@ source is unchanged and no shim ships in either runtime image.
   pushes keep cache. After successful promotion, the `release` job creates or
   updates GitHub Releases per published standard/dev image, carrying the full
   changelog, immutable tag, image digest, provenance/SBOM and scan links, and
-  attaching `CHANGELOG.md`. Only the `release` job receives `contents: write`.
+  attaching `CHANGELOG.md`, `result.txt`, `sbom.json`, `vuln.json`, and
+  `scan-metadata.json`. Only the `release` job receives `contents: write`.
 
 ## Digest pinning and rollback
 

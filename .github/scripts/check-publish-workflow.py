@@ -199,12 +199,35 @@ def check_workflow(workflow: str) -> None:
         "    permissions:\n      contents: write\n" in release,
         "release job must grant contents: write",
     )
+    release_permissions = release.split("    permissions:\n", 1)[1].split("    strategy:\n", 1)[0]
+    permission_entries = re.findall(
+        r"(?m)^      ([a-z0-9-]+):[ \t]+([a-z0-9-]+)[ \t]*$",
+        release_permissions,
+    )
+    require(
+        len(permission_entries) == 1 and dict(permission_entries) == {"contents": "write"},
+        "release job must grant exactly contents: write and no other permissions",
+    )
     require("      packages:" not in release, "release job must not grant package access")
     require("      id-token:" not in release, "release job must not grant id-token access")
+    require("persist-credentials: false" in release, "release checkout must not persist credentials")
+    require("persist-credentials: true" not in release, "release checkout must not persist credentials")
+    require(
+        "name: digest-${{ matrix.key }}-a${{ github.run_attempt }}" in release,
+        "release job must use the current run attempt's digest artifact",
+    )
+    require(
+        "name: scan-${{ matrix.key }}-a${{ github.run_attempt }}" in release,
+        "release job must use the current run attempt's scan artifact",
+    )
     require("GH_TOKEN: ${{ github.token }}" in release, "release job must authenticate GitHub CLI")
     require("python3 scripts/release-notes.py" in release, "release job must generate notes from CHANGELOG.md")
     require("gh release create" in release, "release job must create GitHub Releases")
     require("CHANGELOG.md" in release, "GitHub Releases must carry the changelog")
+    require("result.txt" in release, "GitHub Releases must carry scan result.txt")
+    require("sbom.json" in release, "GitHub Releases must carry SBOM")
+    require("vuln.json" in release, "GitHub Releases must carry vulnerability report")
+    require("scan-metadata.json" in release, "GitHub Releases must carry scan metadata")
 
 
 def expect_mutation_failure(workflow: str, name: str, expected_error: str) -> None:
@@ -257,6 +280,35 @@ def self_test(workflow: str) -> None:
         "release job must grant contents: write",
     )
 
+    overbroad_release = release.replace("      contents: write\n", "      contents: write\n      issues: write\n", 1)
+    require(overbroad_release != release, "over-broad release permission mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(release, overbroad_release, 1),
+        "extra release permission",
+        "release job must grant exactly contents: write",
+    )
+
+    release_with_credentials = release.replace(
+        "persist-credentials: false\n          fetch-depth: 0",
+        "persist-credentials: true\n          fetch-depth: 0",
+        1,
+    )
+    require(release_with_credentials != release, "release credential-persistence mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(release, release_with_credentials, 1),
+        "release credential persistence",
+        "release checkout must not persist credentials",
+    )
+
+    digest_name = "name: digest-${{ matrix.key }}-a${{ github.run_attempt }}"
+    stale_digest_name = "name: digest-${{ matrix.key }}-a1"
+    require(digest_name in release, "digest artifact-name mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(release, release.replace(digest_name, stale_digest_name, 1), 1),
+        "stale digest artifact",
+        "current run attempt's digest artifact",
+    )
+
     prepare = job_block(workflow, "prepare")
     require("fetch-depth: 2" in prepare, "fetch-depth mutation did not apply")
     expect_mutation_failure(
@@ -281,7 +333,7 @@ def main() -> int:
         return 1
 
     if sys.argv[1:] == ["--self-test"]:
-        print("publish workflow mutation self-test passed (5 regressions rejected)")
+        print("publish workflow mutation self-test passed (8 regressions rejected)")
     else:
         print("publish workflow credential, digest, and promotion checks passed")
     return 0

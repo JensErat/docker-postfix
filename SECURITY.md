@@ -101,5 +101,6 @@ manifest and Renovate rules.
 - [Tests](tests/README.md) — how the hardened, TLS, and scan checks are run.
 - [Changelog](CHANGELOG.md) — image changes and security-relevant upstream
   Postfix release information. Live publishes carry the changelog on GitHub
-  Releases with image digest, provenance/SBOM, and scan links.
+  Releases with image digest, provenance/SBOM, scan links, and scan evidence
+  assets (`result.txt`, `sbom.json`, `vuln.json`, `scan-metadata.json`).
 - [README](README.md) — deployment examples and release/pinning guidance.

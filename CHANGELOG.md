@@ -8,10 +8,11 @@ test or automation changes. The format follows
 Users find the changelog at [`CHANGELOG.md`](CHANGELOG.md) in the repository
 root. Entries are committed before image publication. On live `main` publishes,
 each published standard/dev image also gets a GitHub Release carrying the full
-changelog, image digest, immutable tag, provenance/SBOM and scan links, and the
-`CHANGELOG.md` asset. `publish.yml` validates the changelog against the previous
-manifest before building and after successful matrix/attestation promotion
-creates or updates the release.
+changelog, image digest, immutable tag, provenance/SBOM and scan links, and
+`CHANGELOG.md`, `result.txt`, `sbom.json`, `vuln.json`, and
+`scan-metadata.json` assets. `publish.yml` validates the changelog against the
+previous manifest before building and after successful matrix/attestation
+promotion creates or updates the release.
 
 ## Maintaining release notes
 
@@ -40,7 +41,8 @@ creates or updates the release.
 - Publish-time changelog validation against the parent manifest.
 - Schedule-only cache busting for daily package-security rebuilds.
 - GitHub Releases per published standard/dev image, carrying `CHANGELOG.md`,
-  image digest, immutable tag, provenance/SBOM and scan links.
+  `result.txt`, `sbom.json`, `vuln.json`, `scan-metadata.json`, image digest,
+  immutable tag, provenance/SBOM and scan links.
 - `scripts/release-notes.py` and release-notes tests.
 
 ### Changed
