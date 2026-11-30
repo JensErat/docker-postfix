@@ -11,11 +11,13 @@ fallback supports the default shallow checkout.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
 import subprocess
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -39,6 +41,10 @@ REQUIRED_FIELDS = {
     "Security-relevant",
     "Security summary",
 }
+
+
+class GitManifestUnavailable(ValueError):
+    """The requested manifest object is absent from the local git clone."""
 
 
 @dataclass(frozen=True)
@@ -72,9 +78,11 @@ def unformat(value: str) -> str:
 
 
 def parse_updates(text: str, problems: list[str]) -> list[PostfixUpdate]:
-    if text.count(START) != text.count(END) or text.count(START) == 0:
+    markers = re.findall(r"<!-- postfix-update:(?:start|end) -->", text)
+    expected_markers = [START, END] * (len(markers) // 2)
+    if not markers or markers != expected_markers:
         problems.append(
-            f"{CHANGELOG}: expected matching, non-empty {START} / {END} blocks"
+            f"{CHANGELOG}: expected non-empty, alternating {START} / {END} blocks"
         )
         return []
 
@@ -261,6 +269,26 @@ def verify(
         if update is None or update.change != "initial-support":
             problems.append(f"{CHANGELOG}: new supported branch {branch} {version} needs an initial-support entry")
 
+    reachable: set[tuple[str, str]] = set()
+    for branch in sorted(current.keys() | base.keys()):
+        release = current.get(branch, base.get(branch))
+        version = release["version"]
+        chain: set[tuple[str, str]] = set()
+        while (branch, version) in by_version:
+            key = (branch, version)
+            if key in chain:
+                problems.append(f"{CHANGELOG}: cyclic Postfix update chain for {branch} {version}")
+                break
+            chain.add(key)
+            reachable.add(key)
+            update = by_version[key]
+            if update.change == "initial-support":
+                break
+            version = update.old_version
+
+    for branch, version in sorted(by_version.keys() - reachable):
+        problems.append(f"{CHANGELOG}: orphan Postfix update for {branch} {version}")
+
     return list(dict.fromkeys(problems))
 
 
@@ -272,7 +300,9 @@ def git_manifest(root: Path, ref: str) -> tuple[dict, str]:
         check=False,
     )
     if result.returncode != 0:
-        raise ValueError(f"cannot read {MANIFEST} from git ref {ref!r}: {result.stderr.strip()}")
+        raise GitManifestUnavailable(
+            f"cannot read {MANIFEST} from git ref {ref!r}: {result.stderr.strip()}"
+        )
     return json.loads(result.stdout), ref
 
 
@@ -291,7 +321,7 @@ def github_pr_base_manifest(root: Path) -> tuple[dict, str]:
 
     try:
         return git_manifest(root, base_sha)
-    except ValueError:
+    except GitManifestUnavailable:
         # actions/checkout defaults to fetch-depth: 1 for pull requests, so the
         # base commit object is normally absent. Fetch the same public file from
         # the base repository instead of silently weakening the bump check.
@@ -302,7 +332,12 @@ def github_pr_base_manifest(root: Path) -> tuple[dict, str]:
         try:
             with urllib.request.urlopen(request, timeout=20) as response:
                 text = response.read().decode("utf-8")
-        except (OSError, UnicodeError) as error:
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            http.client.HTTPException,
+            UnicodeDecodeError,
+        ) as error:
             raise ValueError(f"cannot fetch base manifest {url}: {error}") from error
         return json.loads(text), f"{repository}@{base_sha}"
 
@@ -319,6 +354,106 @@ def local_base_manifest(root: Path) -> tuple[dict, str]:
 
 def load_current(root: Path) -> dict:
     return json.loads((root / MANIFEST).read_text(encoding="utf-8"))
+
+
+def base_resolution_self_test() -> None:
+    import contextlib
+    import io
+    import tempfile
+    from unittest import mock
+
+    source = "https://postfix.mirrors.ovh.net/postfix-release"
+    current = {
+        "source": {"baseUrl": source},
+        "releases": [{"branch": "3.11", "version": "3.11.9", "supported": True, "sha256": "b" * 64}],
+    }
+    base = {
+        "source": {"baseUrl": source},
+        "releases": [{"branch": "3.11", "version": "3.11.8", "supported": True, "sha256": "a" * 64}],
+    }
+    changelog = (
+        f"{START}\n| Field | Value |\n| --- | --- |\n"
+        "| Branch | `3.11` |\n| Change | `version-bump` |\n"
+        "| Old version | `3.11.8` |\n| New version | `3.11.9` |\n"
+        f"| Upstream source | <{source}/official/postfix-3.11.9.tar.gz> |\n"
+        f"| SHA-256 | `{'b' * 64}` |\n"
+        "| Upstream announcement | <https://www.postfix.org/announcements/postfix-3.11.9.html> |\n"
+        "| Security-relevant | `yes` |\n| Security summary | Fixture security fix. |\n"
+        f"{END}\n"
+    )
+    repository = "example/docker-postfix"
+    base_sha = "a" * 40
+    expected_url = f"https://raw.githubusercontent.com/{repository}/{base_sha}/{MANIFEST}"
+    missing_git = subprocess.CompletedProcess([], 128, stdout="", stderr="missing git object")
+
+    with tempfile.TemporaryDirectory(prefix="check-changelog-base-") as temporary:
+        root = Path(temporary)
+        (root / "versions").mkdir()
+        (root / MANIFEST).write_text(json.dumps(current), encoding="utf-8")
+        (root / CHANGELOG).write_text(changelog, encoding="utf-8")
+        event = root / "event.json"
+        event.write_text(
+            json.dumps(
+                {
+                    "repository": {"full_name": repository},
+                    "pull_request": {"base": {"sha": base_sha}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        environment = {
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_EVENT_PATH": str(event),
+        }
+        arguments = ["check-changelog.py", "--root", str(root)]
+
+        with (
+            mock.patch.dict(os.environ, environment),
+            mock.patch.object(subprocess, "run", return_value=missing_git),
+            mock.patch.object(
+                urllib.request,
+                "urlopen",
+                return_value=io.BytesIO(json.dumps(base).encode("utf-8")),
+            ) as urlopen,
+            mock.patch.object(sys, "argv", arguments),
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+        ):
+            assert main() == 0
+        request = urlopen.call_args.args[0]
+        assert request.full_url == expected_url, request.full_url
+        assert urlopen.call_args.kwargs == {"timeout": 20}, urlopen.call_args
+        assert f"{repository}@{base_sha}" in stdout.getvalue(), stdout.getvalue()
+
+        with (
+            mock.patch.dict(os.environ, environment),
+            mock.patch.object(subprocess, "run", return_value=missing_git),
+            mock.patch.object(
+                urllib.request, "urlopen", side_effect=urllib.error.URLError("offline")
+            ) as urlopen,
+            mock.patch.object(sys, "argv", arguments),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            assert run() == 1
+        assert urlopen.call_args.args[0].full_url == expected_url
+        assert "cannot fetch base manifest" in stderr.getvalue(), stderr.getvalue()
+        assert base_sha in stderr.getvalue(), stderr.getvalue()
+
+        with (
+            mock.patch.dict(os.environ, environment),
+            mock.patch.object(
+                subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, stdout="not json", stderr=""),
+            ),
+            mock.patch.object(urllib.request, "urlopen") as urlopen,
+        ):
+            try:
+                github_pr_base_manifest(root)
+            except json.JSONDecodeError:
+                pass
+            else:
+                raise AssertionError("malformed git manifest did not fail closed")
+        urlopen.assert_not_called()
 
 
 def self_test() -> None:
@@ -360,7 +495,21 @@ def self_test() -> None:
         assert any("security-relevant must be" in problem for problem in verify(root, current, base, entry(security="maybe")))
         assert any("security summary must not be empty" in problem for problem in verify(root, current, base, entry(summary="")))
         assert any("missing fields" in problem for problem in verify(root, current, base, entry().replace("| Old version | `3.11.8` |\n", "")))
-        assert any("duplicate Postfix update" in problem for problem in verify(root, current, base, entry() + entry()))
+        assert any(
+            "duplicate Postfix update" in problem
+            for problem in verify(root, current, base, entry() + entry())
+        )
+        assert any(
+            "orphan Postfix update for 3.11 3.11.10" in problem
+            for problem in verify(root, current, base, entry() + entry(new="3.11.10"))
+        )
+        historical = entry(old="none", new="3.11.8", change="initial-support").replace(
+            "b" * 64, "a" * 64
+        )
+        assert verify(root, current, base, historical + entry()) == []
+        orphan_problems: list[str] = []
+        assert parse_updates(f"{END}\n{entry()}{START}", orphan_problems) == []
+        assert any("alternating" in problem for problem in orphan_problems), orphan_problems
 
         initial_current = {
             **current,
@@ -368,6 +517,8 @@ def self_test() -> None:
         }
         initial = entry(old="none", new="3.11.8", change="initial-support").replace("b" * 64, "a" * 64)
         assert verify(root, initial_current, {"releases": []}, initial) == []
+
+    base_resolution_self_test()
 
 
 def main() -> int:
@@ -404,9 +555,13 @@ def main() -> int:
     return 0
 
 
-if __name__ == "__main__":
+def run() -> int:
     try:
-        raise SystemExit(main())
+        return main()
     except (OSError, ValueError, KeyError, json.JSONDecodeError) as error:
         print(f"changelog error: {error}", file=sys.stderr)
-        raise SystemExit(1)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(run())

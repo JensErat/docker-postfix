@@ -33,7 +33,9 @@ source commit for each immutable build tag.
 
 ### Changed
 
-- Corrected README, SECURITY, and hardening examples and build-trust wording.
+- Corrected README, SECURITY, hardening, and test-harness mount guidance.
+- Added automated coverage for PR base-manifest resolution and fail-closed
+  fetch errors; orphan changelog update blocks are now rejected.
 - Added `.github/scripts/__pycache__` to `make clean`.
 
 ### Postfix updates
