@@ -67,7 +67,9 @@ cp "$repo/scripts/manifest.py" "$tmp/scripts/manifest.py"
 cp "$repo/keys/wietse.gpg" "$tmp/keys/wietse.gpg"
 cp "$repo/tests/e2e.sh" "$tmp/tests/e2e.sh"
 cp "$repo/tests/smtp_sink.py" "$tmp/tests/smtp_sink.py"
-cp "$repo/config/main.cf" "$tmp/config/main.cf"
+# E2E consumes both main.cf and master.cf. Copy the complete config tree so
+# adding another required config file cannot leave this workspace incomplete.
+cp -R "$repo/config/." "$tmp/config/"
 
 python3 - "$repo/versions/postfix.json" "$tmp/versions/postfix.json" "$version" <<'PY'
 import json

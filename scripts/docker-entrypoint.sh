@@ -80,7 +80,7 @@ wait_for_child() {
     done
 }
 
-# shellcheck disable=SC2329 # Invoked by the TERM/INT trap.
+# shellcheck disable=SC2317,SC2329 # Invoked indirectly by the TERM/INT trap.
 on_signal() {
     stop_requested=1
     if [ -n "$master_pid" ]; then
