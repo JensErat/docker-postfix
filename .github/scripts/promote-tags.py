@@ -26,6 +26,9 @@ Safety rules enforced here (independently of the workflow's job dependencies):
 * rollback is a separate operation requiring the literal approval `ROLLBACK`,
   an explicit target digest, and explicit existing aliases. Its audit record is
   written before the first registry mutation and includes the target digest;
+* protected aliases are re-read immediately before mutation to detect a state
+  change after preflight, and every successful/remaining alias is persisted so
+  an operator can retry or compensate a partial failure;
 * a missing or conflicting digest aborts the whole plan before any command is
   emitted or executed.
 
@@ -65,10 +68,20 @@ MUTABLE_DEV_ALIAS_RE = re.compile(
 )
 VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$", re.ASCII)
 ROLLBACK_APPROVAL = "ROLLBACK"
+MUTATION_TIMEOUT_SECONDS = 120
 
 
 class PromotionError(ValueError):
     """Raised when a promotion plan cannot be produced safely."""
+
+
+class AliasMutationError(PromotionError):
+    """A mutation/state-recheck failure tied to one alias."""
+
+    def __init__(self, alias: str, message: str, *, uncertain: bool = False):
+        super().__init__(message)
+        self.alias = alias
+        self.uncertain = uncertain
 
 
 def version_key(version: str) -> tuple[int, ...]:
@@ -335,6 +348,17 @@ def alias_accepts_version(alias: str, version: str) -> bool:
     return False
 
 
+def normalized_variant(architecture: str, variant: object) -> str | None:
+    """Normalize default OCI variants shared by manifest and config output."""
+    if variant is None:
+        return None
+    if not isinstance(variant, str) or not variant or "/" in variant:
+        raise PromotionError(f"registry manifest has an invalid platform variant: {variant!r}")
+    if (architecture, variant) in {("arm64", "v8"), ("amd64", "v1")}:
+        return None
+    return variant
+
+
 def platform_key(platform: object) -> str:
     if not isinstance(platform, dict):
         raise PromotionError("registry manifest platform is missing")
@@ -344,10 +368,27 @@ def platform_key(platform: object) -> str:
         for value in (os_name, architecture)
     ):
         raise PromotionError(f"registry manifest has an unknown platform: {platform!r}")
-    variant = platform.get("variant")
-    if variant is not None and (not isinstance(variant, str) or not variant or "/" in variant):
-        raise PromotionError(f"registry manifest has an invalid platform variant: {platform!r}")
+    variant = normalized_variant(architecture, platform.get("variant"))
     return f"{os_name}/{architecture}" + (f"/{variant}" if variant else "")
+
+
+def normalize_image_platforms(image: dict, alias: str) -> dict[str, object]:
+    """Normalize Buildx's platform-keyed image map and reject collisions."""
+    normalized: dict[str, object] = {}
+    for raw_key, config in image.items():
+        if not isinstance(raw_key, str):
+            raise PromotionError(f"{alias}: registry image platform key is malformed")
+        parts = raw_key.split("/")
+        if len(parts) not in {2, 3}:
+            raise PromotionError(f"{alias}: registry image platform key is malformed: {raw_key!r}")
+        key = platform_key({
+            "os": parts[0], "architecture": parts[1],
+            "variant": parts[2] if len(parts) == 3 else None,
+        })
+        if key in normalized:
+            raise PromotionError(f"{alias}: ambiguous duplicate registry platform {key}")
+        normalized[key] = config
+    return normalized
 
 
 def parse_registry_inspection(alias: str, payload: object) -> dict:
@@ -385,12 +426,24 @@ def parse_registry_inspection(alias: str, payload: object) -> dict:
             expected_platforms.add(key)
         if not expected_platforms:
             raise PromotionError(f"{alias}: registry index contains no image platforms")
-        if set(image) != expected_platforms:
-            raise PromotionError(
-                f"{alias}: registry platform mismatch: index={sorted(expected_platforms)} "
-                f"configs={sorted(str(key) for key in image)}"
-            )
-        configs = {key: image[key] for key in expected_platforms}
+        # Buildx emits a platform-keyed map for multi-platform images, but a
+        # bare image config for a single-platform index with attestations.
+        if len(expected_platforms) == 1 and isinstance(image.get("config"), dict):
+            key = platform_key(image)
+            if key != next(iter(expected_platforms)):
+                raise PromotionError(
+                    f"{alias}: registry platform mismatch: index={sorted(expected_platforms)} "
+                    f"config={key}"
+                )
+            configs = {key: image}
+        else:
+            image_platforms = normalize_image_platforms(image, alias)
+            if set(image_platforms) != expected_platforms:
+                raise PromotionError(
+                    f"{alias}: registry platform mismatch: index={sorted(expected_platforms)} "
+                    f"configs={sorted(image_platforms)}"
+                )
+            configs = image_platforms
     else:
         configs = {platform_key(image): image}
 
@@ -398,11 +451,8 @@ def parse_registry_inspection(alias: str, payload: object) -> dict:
     for key, config in configs.items():
         if not isinstance(config, dict) or not isinstance(config.get("config"), dict):
             raise PromotionError(f"{alias}: missing image config for {key}")
-        parts = key.split("/")
-        if config.get("os") != parts[0] or config.get("architecture") != parts[1]:
+        if platform_key(config) != key:
             raise PromotionError(f"{alias}: image config does not match registry platform {key}")
-        if len(parts) > 2 and config.get("variant") != parts[2]:
-            raise PromotionError(f"{alias}: image config variant does not match registry platform {key}")
         labels = config["config"].get("Labels") or {}
         if not isinstance(labels, dict):
             raise PromotionError(f"{alias}: malformed image labels for {key}")
@@ -491,7 +541,10 @@ def preflight_monotonicity(plan: list[dict], registry_state: dict) -> list[dict]
             raise PromotionError(f"{alias}: missing registry state")
         current = registry_state[alias]
         if current is None:
-            checks.append({"alias": alias, "candidate_version": candidate, "current_version": None, "result": "create"})
+            checks.append({
+                "alias": alias, "candidate_version": candidate,
+                "current_version": None, "current_digest": None, "result": "create",
+            })
             continue
         current = validate_registry_entry(alias, current)
         if version_key(candidate) < version_key(current["version"]):
@@ -573,7 +626,35 @@ def commands(plan: list[dict], repository: str) -> list[list[str]]:
     ]
 
 
-def promote(plan: list[dict], repository: str, *, dry_run: bool) -> None:
+def verify_alias_unchanged(repository: str, item: dict, inspector) -> None:
+    """Recheck a preflighted alias immediately before its mutation."""
+    if "current_digest" not in item:
+        return
+    alias = item["alias"]
+    expected = item["current_digest"]
+    current = inspector(repository, alias)
+    if current is None:
+        if expected is not None:
+            raise AliasMutationError(alias, f"{alias}: registry alias disappeared after preflight")
+        return
+    current = validate_registry_entry(alias, current)
+    if expected is None:
+        raise AliasMutationError(
+            alias, f"{alias}: registry alias appeared after preflight ({current['digest']})",
+        )
+    if current["digest"] != expected:
+        raise AliasMutationError(
+            alias,
+            f"{alias}: registry alias changed after preflight "
+            f"({expected} -> {current['digest']}); re-run preflight",
+        )
+
+
+def promote(
+    plan: list[dict], repository: str, *, dry_run: bool,
+    on_attempt=None, on_applied=None, inspector=None, verify_state: bool = True,
+) -> None:
+    inspector = inspector or inspect_registry_alias
     cmds = commands(plan, repository)
     if dry_run:
         # Keep stdout as a single JSON report; the human-readable preview goes
@@ -581,11 +662,32 @@ def promote(plan: list[dict], repository: str, *, dry_run: bool) -> None:
         for cmd in cmds:
             print("DRY-RUN " + shlex.join(cmd), file=sys.stderr)
         return
-    for cmd in cmds:
+    for item, cmd in zip(plan, cmds):
+        alias = item["alias"]
+        if on_attempt is not None:
+            on_attempt(item)
+        if verify_state:
+            try:
+                verify_alias_unchanged(repository, item, inspector)
+            except AliasMutationError:
+                raise
+            except PromotionError as error:
+                raise AliasMutationError(alias, f"{alias}: cannot recheck registry state: {error}") from error
         try:
-            subprocess.run(cmd, check=True)
-        except (OSError, subprocess.CalledProcessError) as error:
-            raise PromotionError(f"alias mutation failed for {cmd[5]}: {error}") from error
+            subprocess.run(cmd, check=True, timeout=MUTATION_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired as error:
+            raise AliasMutationError(
+                alias, f"alias mutation timed out for {alias}; inspect the registry before retrying",
+                uncertain=True,
+            ) from error
+        except subprocess.CalledProcessError as error:
+            raise AliasMutationError(
+                alias, f"alias mutation failed for {alias}: {error}", uncertain=True,
+            ) from error
+        except OSError as error:
+            raise AliasMutationError(alias, f"alias mutation could not start for {alias}: {error}") from error
+        if on_applied is not None:
+            on_applied(item)
 
 
 def write_record(path: Path, record: dict) -> None:
@@ -601,24 +703,113 @@ def write_record(path: Path, record: dict) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def recovery_details(
+    plan: list[dict], repository: str, applied_aliases: list[str], remaining_aliases: list[str],
+    *, failed_alias: str | None = None, uncertain_aliases: list[str] | None = None,
+) -> dict:
+    """Persist explicit retry and compensation commands for partial mutations."""
+    by_alias = {item["alias"]: item for item in plan}
+    retry_plan = [
+        {"alias": alias, "digest": by_alias[alias]["digest"], "command": shlex.join(commands([by_alias[alias]], repository)[0])}
+        for alias in remaining_aliases
+    ]
+    restore_plan = []
+    manual_delete_required = []
+    manual_inspect_required = []
+    for alias in applied_aliases:
+        item = by_alias[alias]
+        if "current_digest" not in item:
+            manual_inspect_required.append(alias)
+        elif item["current_digest"] is None:
+            manual_delete_required.append(alias)
+        else:
+            restore = {**item, "digest": item["current_digest"]}
+            restore_plan.append({
+                "alias": alias, "digest": item["current_digest"],
+                "command": shlex.join(commands([restore], repository)[0]),
+            })
+    uncertain_aliases = sorted(set(uncertain_aliases or []))
+    inspect_first = sorted(set(uncertain_aliases + ([failed_alias] if failed_alias else [])))
+    guidance = [
+        "Do not retry blindly: inspect failed or uncertain aliases and re-run preflight first.",
+        "Use retry_plan to finish aliases that have not been confirmed applied.",
+        "Use restore_plan to compensate applied aliases to their preflight digests.",
+    ]
+    if manual_delete_required:
+        guidance.append("Aliases in manual_delete_required were absent before this run; delete them manually if compensation is required.")
+    if manual_inspect_required:
+        guidance.append("Aliases in manual_inspect_required had no preflight digest; inspect them or re-run the publish workflow to recover.")
+    return {
+        "inspect_first": inspect_first,
+        "retry_plan": retry_plan,
+        "restore_plan": restore_plan,
+        "manual_delete_required": manual_delete_required,
+        "manual_inspect_required": manual_inspect_required,
+        "guidance": guidance,
+    }
+
+
 def execute_with_record(
     plan: list[dict], repository: str, record: dict, record_path: Path | None, *, dry_run: bool,
 ) -> None:
-    record["status"] = "dry-run" if dry_run else "planned"
+    applied: list[str] = []
+    remaining = [item["alias"] for item in plan]
+    record.update({
+        "status": "dry-run" if dry_run else "planned",
+        "applied_aliases": applied,
+        "remaining_aliases": remaining,
+        "current_alias": None,
+        "failed_alias": None,
+        "uncertain_aliases": [],
+    })
+    record["recovery"] = recovery_details(plan, repository, applied, remaining)
     if record_path is not None:
         write_record(record_path, record)
-    try:
-        promote(plan, repository, dry_run=dry_run)
-    except PromotionError:
-        if not dry_run:
-            record["status"] = "failed"
-            if record_path is not None:
-                write_record(record_path, record)
-        raise
-    if not dry_run:
-        record["status"] = "completed"
+    if dry_run:
+        promote(plan, repository, dry_run=True)
+        return
+
+    def persist() -> None:
+        record["recovery"] = recovery_details(
+            plan, repository, applied, remaining,
+            failed_alias=record["failed_alias"], uncertain_aliases=record["uncertain_aliases"],
+        )
         if record_path is not None:
             write_record(record_path, record)
+
+    def on_attempt(item: dict) -> None:
+        record["current_alias"] = item["alias"]
+        persist()
+
+    def on_applied(item: dict) -> None:
+        alias = item["alias"]
+        if alias not in applied:
+            applied.append(alias)
+        if alias in remaining:
+            remaining.remove(alias)
+        record["current_alias"] = None
+        persist()
+
+    try:
+        promote(
+            plan, repository, dry_run=False,
+            on_attempt=on_attempt, on_applied=on_applied,
+        )
+    except AliasMutationError as error:
+        record["status"] = "failed"
+        record["failed_alias"] = error.alias
+        record["current_alias"] = None
+        if error.uncertain:
+            record["uncertain_aliases"] = sorted(set(record["uncertain_aliases"] + [error.alias]))
+        persist()
+        raise
+    except PromotionError:
+        record["status"] = "failed"
+        record["current_alias"] = None
+        persist()
+        raise
+    record["status"] = "completed"
+    persist()
 
 
 def audit_context() -> dict:
@@ -869,6 +1060,52 @@ def self_test() -> None:
     # disagreeing platforms, duplicate platforms, and incomplete inspections.
     parsed = parse_registry_inspection("latest", sample_inspection("3.11.8"))
     assert parsed["version"] == "3.11.8" and parsed["platforms"] == ["linux/amd64"]
+
+    # Buildx emits a bare image config (not a platform-keyed map) when an OCI
+    # index contains one real platform plus an attestation manifest.
+    single_attested = {
+        "manifest": {
+            "digest": "sha256:" + "d" * 64,
+            "manifests": [
+                {"digest": "sha256:" + "1" * 64, "platform": {"os": "linux", "architecture": "amd64"}},
+                {
+                    "digest": "sha256:" + "2" * 64,
+                    "platform": {"os": "unknown", "architecture": "unknown"},
+                    "annotations": {"vnd.docker.reference.type": "attestation-manifest"},
+                },
+            ],
+        },
+        "image": {
+            "os": "linux", "architecture": "amd64",
+            "config": {"Labels": {"org.opencontainers.image.version": "3.11.8"}},
+        },
+    }
+    attested = parse_registry_inspection("latest", single_attested)
+    assert attested["version"] == "3.11.8" and attested["platforms"] == ["linux/amd64"]
+
+    # Default variants may be present in the index but omitted from Buildx's
+    # image map/config; normalize both representations before comparison.
+    variant_index = {
+        "manifest": {
+            "digest": "sha256:" + "d" * 64,
+            "manifests": [{
+                "digest": "sha256:" + "e" * 64,
+                "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"},
+            }],
+        },
+        "image": {
+            "linux/arm64": {
+                "os": "linux", "architecture": "arm64",
+                "config": {"Labels": {"org.opencontainers.image.version": "3.11.8"}},
+            },
+        },
+    }
+    variant = parse_registry_inspection("3", variant_index)
+    assert variant["platforms"] == ["linux/arm64"]
+    expect_error("normalized duplicate platform", lambda: normalize_image_platforms({
+        "linux/arm64": {}, "linux/arm64/v8": {},
+    }, "3"))
+
     no_label = sample_inspection("3.11.8")
     no_label["image"]["config"]["Labels"] = {}
     expect_error("missing OCI version label", lambda: parse_registry_inspection("latest", no_label))
@@ -913,6 +1150,36 @@ def self_test() -> None:
         return_value=subprocess.CompletedProcess([], 1, stderr=f"ERROR: {REPOSITORY}:latest: not found"),
     ):
         assert inspect_registry_alias(REPOSITORY, "latest") is None
+
+    # Recheck protected state immediately before mutation. A changed digest must
+    # prevent the command entirely, and timed-out mutations are marked uncertain.
+    state_plan = [{
+        "alias": "latest", "digest": "sha256:" + "f" * 64,
+        "version": "3.11.8", "current_digest": "sha256:" + "a" * 64,
+    }]
+    changed = {
+        "alias": "latest", "digest": "sha256:" + "b" * 64,
+        "version": "3.11.9", "platforms": ["linux/amd64"],
+    }
+    with (
+        patch.object(sys.modules[__name__], "inspect_registry_alias", return_value=changed),
+        patch.object(subprocess, "run") as run,
+    ):
+        expect_error("registry changed after preflight", lambda: promote(state_plan, REPOSITORY, dry_run=False))
+    run.assert_not_called()
+    timeout_plan = [{**state_plan[0], "current_digest": None}]
+    timeout_cmd = commands(timeout_plan, REPOSITORY)[0]
+    with (
+        patch.object(sys.modules[__name__], "inspect_registry_alias", return_value=None),
+        patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(timeout_cmd, MUTATION_TIMEOUT_SECONDS)) as run,
+    ):
+        try:
+            promote(timeout_plan, REPOSITORY, dry_run=False)
+        except AliasMutationError as error:
+            assert error.alias == "latest" and error.uncertain is True
+        else:
+            raise AssertionError("expected timed-out alias mutation")
+    assert run.call_args.kwargs["timeout"] == MUTATION_TIMEOUT_SECONDS
 
     # Rollback is explicit and digest-bound. It may intentionally move backward,
     # but never without approval, an existing advertised alias, or a target whose
@@ -1009,7 +1276,7 @@ def self_test() -> None:
         audit_path = root / "rollback-record.json"
         audit = {"operation": "rollback", "target_digest": rollback_digest}
 
-        def check_record_before_mutation(_plan, _repository, *, dry_run):
+        def check_record_before_mutation(_plan, _repository, *, dry_run, **_kwargs):
             assert dry_run is False
             saved = json.loads(audit_path.read_text())
             assert saved["status"] == "planned" and saved["target_digest"] == rollback_digest
@@ -1017,6 +1284,55 @@ def self_test() -> None:
         with patch.object(sys.modules[__name__], "promote", side_effect=check_record_before_mutation):
             execute_with_record([], REPOSITORY, audit, audit_path, dry_run=False)
         assert json.loads(audit_path.read_text())["status"] == "completed"
+
+        # A failure after one successful mutation must persist exactly what was
+        # applied, what remains, and usable retry/compensation commands.
+        partial_plan = [
+            {
+                "alias": alias, "digest": "sha256:" + "f" * 64,
+                "version": "3.11.8", "current_digest": "sha256:" + char * 64,
+            }
+            for alias, char in (("latest", "a"), ("3", "b"), ("3.11", "c"))
+        ]
+        partial_record = {"operation": "promote", "repository": REPOSITORY}
+        partial_path = root / "partial-record.json"
+        current_by_alias = {item["alias"]: item for item in partial_plan}
+
+        def current_state(_repository, alias):
+            return {
+                "alias": alias, "digest": current_by_alias[alias]["current_digest"],
+                "version": "3.11.7", "platforms": ["linux/amd64"],
+            }
+
+        def fail_second(cmd, *, check, timeout):
+            assert check is True and timeout == MUTATION_TIMEOUT_SECONDS
+            if cmd[5] == f"{REPOSITORY}:3":
+                raise subprocess.CalledProcessError(1, cmd)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with (
+            patch.object(sys.modules[__name__], "inspect_registry_alias", side_effect=current_state),
+            patch.object(subprocess, "run", side_effect=fail_second),
+        ):
+            expect_error(
+                "partial alias mutation",
+                lambda: execute_with_record(
+                    partial_plan, REPOSITORY, partial_record, partial_path, dry_run=False,
+                ),
+            )
+        saved = json.loads(partial_path.read_text())
+        assert saved["status"] == "failed" and saved["failed_alias"] == "3"
+        assert saved["applied_aliases"] == ["latest"]
+        assert saved["remaining_aliases"] == ["3", "3.11"]
+        assert saved["uncertain_aliases"] == ["3"]
+        assert [item["alias"] for item in saved["recovery"]["retry_plan"]] == ["3", "3.11"]
+        assert [item["alias"] for item in saved["recovery"]["restore_plan"]] == ["latest"]
+        assert "sha256:" + "a" * 64 in saved["recovery"]["restore_plan"][0]["command"]
+        created = recovery_details(
+            [{"alias": "latest", "digest": "sha256:" + "f" * 64, "current_digest": None}],
+            REPOSITORY, ["latest"], [],
+        )
+        assert created["manual_delete_required"] == ["latest"]
 
         # Exercise rollback argument parsing and CLI wiring without a registry.
         cli_record = root / "rollback-cli-record.json"
@@ -1118,8 +1434,14 @@ def main() -> int:
             protected = {item["alias"] for item in plan if is_protected_alias(item["alias"])}
             registry_state = read_registry_state(args.repository, protected)
             registry_checks = preflight_monotonicity(plan, registry_state)
+            checks_by_alias = {item["alias"]: item for item in registry_checks}
+            for item in plan:
+                check = checks_by_alias.get(item["alias"])
+                if check is not None:
+                    item["current_digest"] = check["current_digest"]
+                    item["current_version"] = check["current_version"]
         record = {
-            "schema_version": 1,
+            "schema_version": 2,
             "operation": "promote",
             "repository": args.repository,
             "recorded_at": datetime.now(timezone.utc).isoformat(),
@@ -1152,7 +1474,7 @@ def main() -> int:
             target_digest, aliases, args.approval, target, registry_state,
         )
         record = {
-            "schema_version": 1,
+            "schema_version": 2,
             "operation": "rollback",
             "repository": args.repository,
             "recorded_at": datetime.now(timezone.utc).isoformat(),
