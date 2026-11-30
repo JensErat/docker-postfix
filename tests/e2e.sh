@@ -501,9 +501,11 @@ stop_during_delivery() {
     chmod 0777 "$stop_delivery_dir/control"
     make_config "$stop_delivery_dir/config"
     cp config/master.cf "$stop_delivery_dir/config/master.cf"
+    gateway=$(docker network inspect "$network" --format '{{(index .IPAM.Config 0).Gateway}}')
+    sed -i '/^relayhost = /d' "$stop_delivery_dir/config/main.cf"
     cat >> "$stop_delivery_dir/config/main.cf" <<EOF
 
-relayhost = [host.docker.internal]:$stop_delivery_sink_port
+relayhost = [$gateway]:$stop_delivery_sink_port
 EOF
 
     # Two real Postfix children deliberately ignore TERM, making premature
