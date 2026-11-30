@@ -309,6 +309,15 @@ def self_test(workflow: str) -> None:
         "current run attempt's digest artifact",
     )
 
+    scan_name = "name: scan-${{ matrix.key }}-a${{ github.run_attempt }}"
+    stale_scan_name = "name: scan-${{ matrix.key }}-a1"
+    require(scan_name in release, "scan artifact-name mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(release, release.replace(scan_name, stale_scan_name, 1), 1),
+        "stale scan artifact",
+        "current run attempt's scan artifact",
+    )
+
     prepare = job_block(workflow, "prepare")
     require("fetch-depth: 2" in prepare, "fetch-depth mutation did not apply")
     expect_mutation_failure(
@@ -333,7 +342,7 @@ def main() -> int:
         return 1
 
     if sys.argv[1:] == ["--self-test"]:
-        print("publish workflow mutation self-test passed (8 regressions rejected)")
+        print("publish workflow mutation self-test passed (9 regressions rejected)")
     else:
         print("publish workflow credential, digest, and promotion checks passed")
     return 0
