@@ -27,7 +27,7 @@ MATRIX_CMD = $(MANIFEST) list-supported | python3 -c 'import json,sys; print("\n
 all: check build
 
 check:
-	python3 -m py_compile scripts/manifest.py scripts/tags.py scripts/check-upstream.py scripts/check-license.py tests/smtp_sink.py .github/scripts/matrix.py .github/scripts/check-pr-title.py .github/scripts/publish-matrix.py .github/scripts/promote-tags.py
+	python3 -m py_compile scripts/manifest.py scripts/tags.py scripts/check-upstream.py scripts/check-license.py tests/smtp_sink.py .github/scripts/matrix.py .github/scripts/check-pr-title.py .github/scripts/publish-matrix.py .github/scripts/promote-tags.py .github/scripts/check-publish-workflow.py
 	python3 scripts/manifest.py check
 	python3 scripts/manifest.py self-test
 	python3 scripts/check-license.py
@@ -36,6 +36,7 @@ check:
 	python3 scripts/check-upstream.py --self-test
 	python3 .github/scripts/publish-matrix.py --self-test
 	python3 .github/scripts/promote-tags.py --self-test
+	python3 .github/scripts/check-publish-workflow.py
 	@set -eu; for script in \
 		scripts/fetch-postfix.sh \
 		scripts/docker-entrypoint.sh \
