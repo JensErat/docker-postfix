@@ -17,6 +17,7 @@ JOB_HEADER_RE = re.compile(r"(?m)^  ([a-z0-9_-]+):[ \t]*$")
 STEP_RE = re.compile(r"(?m)^      - ")
 USES_RE = re.compile(r"(?m)^        uses: ([^\s#]+)")
 PINNED_LOGIN_RE = re.compile(r"docker/login-action@[0-9a-f]{40}")
+PINNED_ATTEST_RE = re.compile(r"actions/attest@[0-9a-f]{40}")
 
 
 def require(condition: bool, message: str) -> None:
@@ -74,6 +75,11 @@ def check_workflow(workflow: str) -> None:
 
     login_step = attest_steps[login_positions[0]]
     login_ref = attest_refs[login_positions[0]]
+    attest_ref = attest_refs[attest_positions[0]]
+    require(
+        PINNED_ATTEST_RE.fullmatch(attest_ref) is not None,
+        "actions/attest must pin a full commit SHA",
+    )
     require(PINNED_LOGIN_RE.fullmatch(login_ref) is not None, "GHCR login must pin a full commit SHA")
     for expected in (
         "registry: ${{ env.REGISTRY }}",
@@ -95,10 +101,20 @@ def check_workflow(workflow: str) -> None:
 
     require("    permissions:\n" in attest, "attest job must declare scoped permissions")
     permissions = attest.split("    permissions:\n", 1)[1].split("    strategy:\n", 1)[0]
-    actual_permissions = set(re.findall(r"(?m)^      ([a-z0-9-]+):", permissions))
+    permission_entries = re.findall(
+        r"(?m)^      ([a-z0-9-]+):[ \t]+([a-z0-9-]+)[ \t]*$", permissions
+    )
+    require(len(permission_entries) == 4, "attest job must declare exactly four permissions")
+    actual_permissions = dict(permission_entries)
+    expected_permissions = {
+        "contents": "read",
+        "id-token": "write",
+        "attestations": "write",
+        "packages": "write",
+    }
     require(
-        actual_permissions == {"contents", "id-token", "attestations", "packages"},
-        f"unexpected attestation permissions: {sorted(actual_permissions)}",
+        actual_permissions == expected_permissions,
+        f"unexpected attestation permissions: {actual_permissions}",
     )
 
     attest_header = attest.split("    permissions:\n", 1)[0]
@@ -143,13 +159,58 @@ def check_workflow(workflow: str) -> None:
     )
 
 
-def main() -> int:
+def expect_mutation_failure(workflow: str, name: str, expected_error: str) -> None:
     try:
-        check_workflow(WORKFLOW_PATH.read_text(encoding="utf-8"))
+        check_workflow(workflow)
+    except AssertionError as error:
+        require(expected_error in str(error), f"{name} failed for an unexpected reason: {error}")
+        print(f"rejected expected regression: {name}")
+        return
+    raise AssertionError(f"workflow check failed to reject mutation: {name}")
+
+
+def self_test(workflow: str) -> None:
+    attest = job_block(workflow, "attest")
+    attest_ref = next(
+        ref
+        for ref in (action_ref(step) for step in steps(attest))
+        if ref.startswith("actions/attest@")
+    )
+    unpinned_attest = attest.replace(f"uses: {attest_ref}", "uses: actions/attest@v4", 1)
+    require(unpinned_attest != attest, "unpinned attestation mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(attest, unpinned_attest, 1),
+        "unpinned actions/attest tag",
+        "actions/attest must pin a full commit SHA",
+    )
+
+    overbroad_attest = attest.replace("      contents: read\n", "      contents: write\n", 1)
+    require(overbroad_attest != attest, "over-broad permission mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(attest, overbroad_attest, 1),
+        "over-broad contents permission",
+        "unexpected attestation permissions",
+    )
+
+
+def main() -> int:
+    if sys.argv[1:] not in ([], ["--self-test"]):
+        print("usage: check-publish-workflow.py [--self-test]", file=sys.stderr)
+        return 2
+
+    try:
+        workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+        check_workflow(workflow)
+        if sys.argv[1:] == ["--self-test"]:
+            self_test(workflow)
     except AssertionError as error:
         print(f"publish workflow check failed: {error}", file=sys.stderr)
         return 1
-    print("publish workflow credential, digest, and promotion checks passed")
+
+    if sys.argv[1:] == ["--self-test"]:
+        print("publish workflow mutation self-test passed (2 regressions rejected)")
+    else:
+        print("publish workflow credential, digest, and promotion checks passed")
     return 0
 
 

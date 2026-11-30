@@ -103,7 +103,7 @@ jobs:
           python3 scripts/tags.py --self-test
           python3 .github/scripts/publish-matrix.py --self-test
           python3 .github/scripts/promote-tags.py --self-test
-          python3 .github/scripts/check-publish-workflow.py
+          python3 .github/scripts/check-publish-workflow.py --self-test
       # Resolve the source metadata once, from the same validated manifest that
       # produced the matrix. Build jobs must pass these values explicitly so a
       # mirror/key rotation in the manifest cannot be silently ignored in CI.

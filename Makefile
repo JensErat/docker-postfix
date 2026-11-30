@@ -36,7 +36,7 @@ check:
 	python3 scripts/check-upstream.py --self-test
 	python3 .github/scripts/publish-matrix.py --self-test
 	python3 .github/scripts/promote-tags.py --self-test
-	python3 .github/scripts/check-publish-workflow.py
+	python3 .github/scripts/check-publish-workflow.py --self-test
 	@set -eu; for script in \
 		scripts/fetch-postfix.sh \
 		scripts/docker-entrypoint.sh \
