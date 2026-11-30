@@ -49,8 +49,12 @@ project.
 - The Postfix master starts as root because the supported releases require it
   to bind port 25, prepare queue directories, and drop privileges for workers.
   Do not set a non-root container user: startup and delivery will fail.
-- Never use `--privileged`, host mounts, or the Docker socket. The test suite
-  uses only throwaway containers and volumes on the default bridge.
+- Never use `--privileged` or the Docker socket. Limit host bind mounts to
+  deliberate read-only configuration/TLS inputs and dedicated writable
+  queue/data directories; prefer named volumes for queue/data. The test suite
+  uses throwaway containers on the default bridge with controlled temporary
+  bind mounts for generated configuration, queue/data directories, and TLS
+  material.
 - Prefer a read-only root filesystem with `tmpfs /tmp` and writable volumes at
   `/var/spool/postfix` and `/var/lib/postfix`. Mount configuration and TLS
   material read-only.
@@ -92,4 +96,6 @@ manifest and Renovate rules.
 - [Hardening](docs/hardening.md) — tested capability set, read-only rootfs,
   volume ownership, the postdrop caveat, and chroot status.
 - [Tests](tests/README.md) — how the hardened, TLS, and scan checks are run.
+- [Changelog](CHANGELOG.md) — image changes and security-relevant upstream
+  Postfix release information.
 - [README](README.md) — deployment examples and release/pinning guidance.
