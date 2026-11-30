@@ -117,7 +117,7 @@ the following:
 
 | Gate | Required before multi-architecture publication |
 | --- | --- |
-| #4 — stable publishing | Prove immutable digest-first GHCR publication, attestations, and full-matrix failure handling in the live release path. |
+| #4 — stable publishing | Immutable digest-first GHCR publication, attestations, full-matrix failure handling, and schedule-only no-cache rebuilds are implemented; native arm64 must still pass before multi-arch promotion. |
 | #19 — promotion safety | Prevent backward alias movement and provide an explicit, guarded rollback mode. |
 | #14 — report-only scanning | Scan the exact pushed digest with a pinned scanner; fail on missing tools, malformed output, and scanner-quality violations; retain CVE findings in artifacts without blocking. |
 | Native arm64 validation | Run the manual workflow successfully for every supported standard and dev image, including E2E, TLS, SBOM, and vulnerability policy. |

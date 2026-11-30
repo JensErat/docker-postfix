@@ -159,6 +159,53 @@ def check_workflow(workflow: str) -> None:
         "live promotion must require successful attestations; dry-run promotion must be separate",
     )
 
+    prepare = job_block(workflow, "prepare")
+    require(
+        "fetch-depth: 2" in prepare,
+        "publish checkout must fetch the parent commit for non-vacuous changelog validation",
+    )
+    require(
+        "python3 scripts/check-changelog.py --base-ref HEAD^" in prepare,
+        "publish must validate CHANGELOG.md against the parent manifest before building",
+    )
+    require(
+        "python3 scripts/release-notes.py --self-test" in prepare,
+        "publish must self-test release-notes generation",
+    )
+
+    build = job_block(workflow, "build")
+    require(
+        "no-cache: ${{ github.event_name == 'schedule' }}" in build,
+        "scheduled rebuilds must disable cache to refresh base-image packages",
+    )
+
+    release = job_block(workflow, "release")
+    require("needs: [prepare, build, attest, promote]" in release, "GitHub Releases must run after promotion")
+    require("    if: >-\n" in release, "GitHub Releases must retain an explicit result gate")
+    release_condition = release.split("    if: >-\n", 1)[1].split("    permissions:\n", 1)[0]
+    normalized_release_condition = " ".join(release_condition.split())
+    expected_release_condition = (
+        "${{ always() && needs.prepare.result == 'success' && "
+        "needs.prepare.outputs.operation == 'promote' && "
+        "needs.prepare.outputs.dry_run != 'true' && "
+        "needs.build.result == 'success' && needs.attest.result == 'success' && "
+        "needs.promote.result == 'success' && github.ref == 'refs/heads/main' }}"
+    )
+    require(
+        normalized_release_condition == expected_release_condition,
+        "GitHub Releases must require successful matrix, attestation, promotion, and non-dry-run main",
+    )
+    require(
+        "    permissions:\n      contents: write\n" in release,
+        "release job must grant contents: write",
+    )
+    require("      packages:" not in release, "release job must not grant package access")
+    require("      id-token:" not in release, "release job must not grant id-token access")
+    require("GH_TOKEN: ${{ github.token }}" in release, "release job must authenticate GitHub CLI")
+    require("python3 scripts/release-notes.py" in release, "release job must generate notes from CHANGELOG.md")
+    require("gh release create" in release, "release job must create GitHub Releases")
+    require("CHANGELOG.md" in release, "GitHub Releases must carry the changelog")
+
 
 def expect_mutation_failure(workflow: str, name: str, expected_error: str) -> None:
     try:
@@ -193,6 +240,31 @@ def self_test(workflow: str) -> None:
         "unexpected attestation permissions",
     )
 
+    build = job_block(workflow, "build")
+    no_cache = "no-cache: ${{ github.event_name == 'schedule' }}"
+    require(no_cache in build, "scheduled no-cache mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(no_cache, "no-cache: false", 1),
+        "scheduled cache bust removed",
+        "scheduled rebuilds must disable cache",
+    )
+
+    release = job_block(workflow, "release")
+    require("      contents: write\n" in release, "release contents-write mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(release, release.replace("      contents: write\n", "      contents: read\n", 1), 1),
+        "release contents permission weakened",
+        "release job must grant contents: write",
+    )
+
+    prepare = job_block(workflow, "prepare")
+    require("fetch-depth: 2" in prepare, "fetch-depth mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(prepare, prepare.replace("fetch-depth: 2", "fetch-depth: 1", 1), 1),
+        "non-vacuous changelog checkout weakened",
+        "must fetch the parent commit",
+    )
+
 
 def main() -> int:
     if sys.argv[1:] not in ([], ["--self-test"]):
@@ -209,7 +281,7 @@ def main() -> int:
         return 1
 
     if sys.argv[1:] == ["--self-test"]:
-        print("publish workflow mutation self-test passed (2 regressions rejected)")
+        print("publish workflow mutation self-test passed (5 regressions rejected)")
     else:
         print("publish workflow credential, digest, and promotion checks passed")
     return 0

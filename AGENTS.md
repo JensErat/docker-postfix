@@ -37,8 +37,10 @@ builds and tests. See `docs/platforms.md` for the remaining acceptance gates.
 - `docs/renovate.md` — Renovate permissions, allowlist, and external setup
 - `scripts/docker-entrypoint.sh` — foreground runtime entrypoint
 - `scripts/scan.sh` / `scripts/scan.py` — SBOM + report-only vulnerability scanner
+- `scripts/release-notes.py` — GitHub Release notes from `CHANGELOG.md` + image digest
 - `config/` — Postfix configuration mounted into the image
 - `tests/` — end-to-end harness and SMTP sink
+- `.github/workflows/publish.yml` — digest-first GHCR publishing, attestations, alias promotion, scheduled no-cache rebuilds, GitHub Releases
 - `.github/workflows/arm64.yml` — manual native arm64 build/E2E validation; no publication
 - `docs/platforms.md` — platform configuration, base-index evidence, and release gates
 - `LICENSE` — upstream dual-license text

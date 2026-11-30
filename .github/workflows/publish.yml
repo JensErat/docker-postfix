@@ -105,6 +105,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+          fetch-depth: 2
       - name: Set up Python
         uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
@@ -155,6 +156,10 @@ jobs:
           python3 .github/scripts/publish-matrix.py --self-test
           python3 .github/scripts/promote-tags.py --self-test
           python3 .github/scripts/check-publish-workflow.py --self-test
+      - name: Validate release changelog
+        run: |
+          python3 scripts/check-changelog.py --base-ref HEAD^
+          python3 scripts/release-notes.py --self-test
       # Resolve the source metadata once, from the same validated manifest that
       # produced the matrix. Build jobs must pass these values explicitly so a
       # mirror/key rotation in the manifest cannot be silently ignored in CI.
@@ -283,6 +288,7 @@ jobs:
             POSTFIX_FINGERPRINT=${{ needs.prepare.outputs.source_fingerprint }}
           provenance: mode=max
           sbom: true
+          no-cache: ${{ github.event_name == 'schedule' }}
           cache-from: type=gha,scope=${{ matrix.key }}
           cache-to: type=gha,mode=max,scope=${{ matrix.key }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.tags.outputs.unique }},push=true,oci-mediatypes=true
@@ -588,6 +594,89 @@ jobs:
           # Early guards can refuse before a record exists; do not mask that
           # primary failure with a secondary missing-artifact error.
           if-no-files-found: warn
+
+  release:
+    name: Create GitHub Releases with changelog
+    needs: [prepare, build, attest, promote]
+    if: >-
+      ${{
+        always() &&
+        needs.prepare.result == 'success' &&
+        needs.prepare.outputs.operation == 'promote' &&
+        needs.prepare.outputs.dry_run != 'true' &&
+        needs.build.result == 'success' &&
+        needs.attest.result == 'success' &&
+        needs.promote.result == 'success' &&
+        github.ref == 'refs/heads/main'
+      }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Set up Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+      - name: Download image digest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: digest-${{ matrix.key }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/digest
+      - name: Generate release notes
+        env:
+          REPOSITORY: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          COMMIT: ${{ github.sha }}
+          PROVENANCE_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SCAN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts
+        run: |
+          set -eu
+          python3 scripts/release-notes.py \
+            --changelog CHANGELOG.md \
+            --digest-json "$RUNNER_TEMP/digest/digest.json" \
+            --repository "$REPOSITORY" \
+            --run-id "$RUN_ID" \
+            --run-attempt "$RUN_ATTEMPT" \
+            --commit "$COMMIT" \
+            --provenance-url "$PROVENANCE_URL" \
+            --scan-url "$SCAN_URL" \
+            --output "$RUNNER_TEMP/release-notes.md"
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ matrix.version }}
+          FLAVOR: ${{ matrix.flavor }}
+        run: |
+          set -eu
+          suffix=""
+          [ "$FLAVOR" = "dev" ] && suffix="-dev"
+          release_tag="v${VERSION}${suffix}"
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$release_tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+            gh release upload "$release_tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              CHANGELOG.md \
+              --clobber
+          else
+            gh release create "$release_tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "$release_tag" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" \
+              --latest=false \
+              CHANGELOG.md
+          fi
 
   # Deliberately separate from the live promoter: this job can never push or
   # mutate aliases and therefore does not need packages: write.
