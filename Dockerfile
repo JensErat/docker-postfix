@@ -1,4 +1,8 @@
 # syntax=docker/dockerfile:1.7
+# BASE_IMAGE is a multi-architecture OCI index digest. BuildKit selects the
+# requested target platform for both stages. Do not switch these stages to
+# BUILDPLATFORM: Postfix and its runtime libraries must be built and packaged
+# for the same target architecture.
 ARG BASE_IMAGE=debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 FROM ${BASE_IMAGE} AS build

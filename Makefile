@@ -8,6 +8,8 @@ MIRROR := $(shell $(MANIFEST) source-base-url)
 KEY_FILE := $(shell $(MANIFEST) source-gpg-key)
 FINGERPRINT := $(shell $(MANIFEST) source-gpg-fingerprint)
 IMAGE ?= jenserat/postfix:$(VERSION)-bootstrap
+# Keep the initial target unchanged. Override for native or emulated arm64 runs.
+PLATFORM ?= linux/amd64
 
 # Local matrix settings; CI can override these per run.
 IMAGE_PREFIX ?= jenserat/postfix
@@ -54,6 +56,7 @@ check:
 
 build:
 	DOCKER_BUILDKIT=1 docker build \
+		--platform "$(PLATFORM)" \
 		--build-arg BASE_IMAGE="$(BASE_IMAGE)" \
 		--build-arg POSTFIX_VERSION="$(VERSION)" \
 		--build-arg POSTFIX_SHA256="$(SHA256)" \
@@ -65,16 +68,16 @@ build:
 		.
 
 e2e:
-	tests/e2e.sh "$(IMAGE)"
+	DOCKER_DEFAULT_PLATFORM="$(PLATFORM)" tests/e2e.sh "$(IMAGE)"
 
 e2e-cancellation:
 	tests/e2e-cancellation.py "$(IMAGE)"
 
 e2e-tls:
-	tests/e2e-tls.sh "$(IMAGE)"
+	DOCKER_DEFAULT_PLATFORM="$(PLATFORM)" tests/e2e-tls.sh "$(IMAGE)"
 
 scan:
-	scripts/scan.sh "$(IMAGE)"
+	DOCKER_DEFAULT_PLATFORM="$(PLATFORM)" scripts/scan.sh "$(IMAGE)"
 
 test: check build e2e e2e-cancellation e2e-tls scan
 
@@ -92,6 +95,7 @@ build-all:
 			--run-number $(RUN_NUMBER) --run-attempt $(RUN_ATTEMPT) | $(FIRST_TAG)); \
 		echo "==> $(IMAGE_PREFIX):$$standard_tag (standard / runtime target)"; \
 		DOCKER_BUILDKIT=1 docker build \
+			--platform "$(PLATFORM)" \
 			--build-arg BASE_IMAGE="$(BASE_IMAGE)" \
 			--build-arg POSTFIX_VERSION="$$version" \
 			--build-arg POSTFIX_SHA256="$$sha256" \
@@ -103,6 +107,7 @@ build-all:
 			.; \
 		echo "==> $(IMAGE_PREFIX):$$dev_tag (dev target)"; \
 		DOCKER_BUILDKIT=1 docker build \
+			--platform "$(PLATFORM)" \
 			--build-arg BASE_IMAGE="$(BASE_IMAGE)" \
 			--build-arg POSTFIX_VERSION="$$version" \
 			--build-arg POSTFIX_SHA256="$$sha256" \
@@ -124,7 +129,8 @@ e2e-all: build-all
 		[ -n "$$version" ] || continue; \
 		standard_tag=$$($(TAGS) --version "$$version" --flavor standard --branch "$$branch" \
 			--run-number $(RUN_NUMBER) --run-attempt $(RUN_ATTEMPT) | $(FIRST_TAG)); \
-		sh scripts/e2e-for-version.sh "$$version" "$(IMAGE_PREFIX):$$standard_tag"; \
+		DOCKER_DEFAULT_PLATFORM="$(PLATFORM)" \
+			sh scripts/e2e-for-version.sh "$$version" "$(IMAGE_PREFIX):$$standard_tag"; \
 	done
 
 clean:
