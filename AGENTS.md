@@ -29,6 +29,7 @@ Use `docker buildx` for publishing work. Use plain `make build` for local iterat
 - `scripts/tags.py` — SemVer-compatible tag generator
 - `scripts/fetch-postfix.sh` — HTTPS-only signed source downloader
 - `.github/scripts/verify-postfix-upgrade.sh` — Renovate checksum updater
+- `.github/scripts/flavor_targets.py` — shared CI/publishing flavor-target map
 - `tests/verify-postfix-upgrade.sh` — no-token GPG/checksum fail-closed test
 - `docs/renovate.md` — Renovate permissions, allowlist, and external setup
 - `scripts/docker-entrypoint.sh` — foreground runtime entrypoint
