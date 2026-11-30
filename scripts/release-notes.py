@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 from typing import Any
 
-DIGEST_PREFIX = "sha256:"
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 def generate_notes(
@@ -35,10 +36,14 @@ def generate_notes(
     image_ref = f"{repository}@{digest}"
     tagged_ref = f"{repository}:{unique}"
 
-    if not digest.startswith(DIGEST_PREFIX):
-        raise ValueError(f"invalid image digest: {digest}")
+    if not isinstance(digest_json["version"], str) or not version:
+        raise ValueError("invalid image version")
     if flavor not in {"standard", "dev"}:
         raise ValueError(f"invalid image flavor: {flavor}")
+    if key != f"{flavor}-{version}":
+        raise ValueError(f"matrix key/version/flavor mismatch: {key} vs {flavor}-{version}")
+    if not isinstance(digest_json["digest"], str) or DIGEST_RE.fullmatch(digest) is None:
+        raise ValueError(f"invalid image digest: {digest}")
 
     lines = [
         f"# {unique}",
@@ -60,8 +65,8 @@ def generate_notes(
         "",
         "- Buildx publishes `provenance: mode=max` and `sbom: true`.",
         f"- GitHub attestation is bound to `{image_ref}`.",
-        f"- Workflow run / provenance: {provenance_url}",
-        f"- Scan artifacts for this matrix entry: {scan_url}",
+        f"- Workflow run (temporary evidence): {provenance_url}",
+        f"- Scan evidence: {scan_url}; `result.txt`, `sbom.json`, `vuln.json`, and `scan-metadata.json` are attached to this release.",
         "- `LICENSE` and `NOTICE` are included in the image; license is `EPL-2.0 OR IPL-1.0`.",
         "",
         "## Changelog",
@@ -98,10 +103,27 @@ def self_test() -> None:
     assert changelog.strip() in notes
     assert "EPL-2.0 OR IPL-1.0" in notes
 
+    for malformed_digest in ("not-a-digest", "sha256:nope", "sha256:" + "a" * 63, "sha256:" + "g" * 64, "SHA256:" + "a" * 64):
+        try:
+            generate_notes(
+                changelog=changelog,
+                digest_json={**digest_json, "digest": malformed_digest},
+                repository="ghcr.io/example/docker-postfix",
+                run_id="42",
+                run_attempt="1",
+                commit="b" * 40,
+                provenance_url="https://example.test",
+                scan_url="https://example.test",
+            )
+        except ValueError as error:
+            assert "invalid image digest" in str(error)
+        else:
+            raise AssertionError(f"invalid digest did not fail: {malformed_digest}")
+
     try:
         generate_notes(
             changelog=changelog,
-            digest_json={**digest_json, "digest": "not-a-digest"},
+            digest_json={**digest_json, "key": "dev-3.11.8"},
             repository="ghcr.io/example/docker-postfix",
             run_id="42",
             run_attempt="1",
@@ -110,9 +132,9 @@ def self_test() -> None:
             scan_url="https://example.test",
         )
     except ValueError as error:
-        assert "invalid image digest" in str(error)
+        assert "matrix key/version/flavor mismatch" in str(error)
     else:
-        raise AssertionError("invalid digest did not fail")
+        raise AssertionError("matrix key/version/flavor mismatch did not fail")
 
 
 def main() -> int:
@@ -125,7 +147,7 @@ def main() -> int:
     parser.add_argument("--run-attempt", default="unknown")
     parser.add_argument("--commit", default="unknown")
     parser.add_argument("--provenance-url", default="https://github.com/JensErat/docker-postfix/actions")
-    parser.add_argument("--scan-url", default="https://github.com/JensErat/docker-postfix/actions")
+    parser.add_argument("--scan-url", default="scan evidence attached to this release")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
 

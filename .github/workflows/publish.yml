@@ -630,6 +630,11 @@ jobs:
         with:
           name: digest-${{ matrix.key }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/digest
+      - name: Download scan evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: scan-${{ matrix.key }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/scan
       - name: Generate release notes
         env:
           REPOSITORY: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
@@ -637,7 +642,7 @@ jobs:
           RUN_ATTEMPT: ${{ github.run_attempt }}
           COMMIT: ${{ github.sha }}
           PROVENANCE_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          SCAN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts
+          SCAN_URL: scan evidence attached to this release; original Actions artifact retention is temporary
         run: |
           set -eu
           python3 scripts/release-notes.py \
@@ -660,6 +665,7 @@ jobs:
           suffix=""
           [ "$FLAVOR" = "dev" ] && suffix="-dev"
           release_tag="v${VERSION}${suffix}"
+          scan_dir="$RUNNER_TEMP/scan"
           if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release edit "$release_tag" \
               --repo "$GITHUB_REPOSITORY" \
@@ -667,6 +673,10 @@ jobs:
             gh release upload "$release_tag" \
               --repo "$GITHUB_REPOSITORY" \
               CHANGELOG.md \
+              "$scan_dir/result.txt" \
+              "$scan_dir/sbom.json" \
+              "$scan_dir/vuln.json" \
+              "$scan_dir/scan-metadata.json" \
               --clobber
           else
             gh release create "$release_tag" \
@@ -675,7 +685,11 @@ jobs:
               --title "$release_tag" \
               --notes-file "$RUNNER_TEMP/release-notes.md" \
               --latest=false \
-              CHANGELOG.md
+              CHANGELOG.md \
+              "$scan_dir/result.txt" \
+              "$scan_dir/sbom.json" \
+              "$scan_dir/vuln.json" \
+              "$scan_dir/scan-metadata.json"
           fi
 
   # Deliberately separate from the live promoter: this job can never push or
