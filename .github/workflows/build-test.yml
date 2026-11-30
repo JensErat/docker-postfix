@@ -59,6 +59,10 @@ jobs:
             echo "key_file=$(python3 scripts/manifest.py source-gpg-key)"
             echo "fingerprint=$(python3 scripts/manifest.py source-gpg-fingerprint)"
           } >> "$GITHUB_OUTPUT"
+      - name: Test flavor-to-target mapping
+        run: python3 .github/scripts/matrix.py --self-test
+      - name: Exercise source verification without credentials
+        run: sh tests/verify-postfix-upgrade.sh
       - name: Generate matrix
         id: matrix
         env:
@@ -73,7 +77,7 @@ jobs:
           jq . "$RUNNER_TEMP/matrix.json"
 
   build:
-    name: Postfix ${{ matrix.version }} (${{ matrix.branch }})
+    name: Postfix ${{ matrix.version }} (${{ matrix.branch }}, ${{ matrix.flavor }})
     needs: prepare
     strategy:
       fail-fast: false
@@ -95,6 +99,7 @@ jobs:
           VERSION: ${{ matrix.version }}
           SHA256: ${{ matrix.sha256 }}
           IMAGE: ${{ matrix.image }}
+          TARGET: ${{ matrix.target }}
           MIRROR: ${{ needs.prepare.outputs.source_mirror }}
           KEY_FILE: ${{ needs.prepare.outputs.source_key_file }}
           FINGERPRINT: ${{ needs.prepare.outputs.source_fingerprint }}
@@ -106,7 +111,12 @@ jobs:
           for value in "$MIRROR" "$KEY_FILE" "$FINGERPRINT"; do
             [ -n "$value" ] || { echo 'manifest source build args are empty; refusing to use Dockerfile defaults' >&2; exit 1; }
           done
+          case "$TARGET" in
+            runtime|dev) ;;
+            *) echo "unsupported Docker target: $TARGET" >&2; exit 1 ;;
+          esac
           DOCKER_BUILDKIT=1 docker build \
+            --target "$TARGET" \
             --build-arg BASE_IMAGE="$base_image" \
             --build-arg POSTFIX_VERSION="$VERSION" \
             --build-arg POSTFIX_SHA256="$SHA256" \

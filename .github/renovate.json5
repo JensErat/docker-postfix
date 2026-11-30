@@ -107,10 +107,12 @@
     },
 
     {
-      // The bot operator must allow this command globally via `allowedCommands`
-      // (global-only option) and provide curl, gnupg and sha256sum in the
-      // Renovate image. The script verifies the pinned upstream signature and
-      // writes the checksum only after verification succeeds.
+      // `allowedCommands` is global-only, so it cannot be set in this repository
+      // config. The dry-run workflow passes this exact anchored allowlist entry:
+      //   ^sh \.github/scripts/verify-postfix-upgrade\.sh [0-9]+\.[0-9]+\.[0-9]+ versions/postfix\.json$
+      // The runner must provide sh, curl, gnupg, python3 and sha256sum. The
+      // script verifies the pinned upstream signer and writes the checksum only
+      // after verification succeeds. See docs/renovate.md for external setup.
       description: 'Verify upstream signature and checksum before a Postfix bump',
       matchManagers: ['custom.regex'],
       postUpgradeTasks: {
@@ -136,7 +138,11 @@
     },
     {
       description: 'CI and Renovate configuration changes always need manual review',
-      matchFileNames: ['.github/workflows/**', '.github/renovate.json5'],
+      matchFileNames: [
+        '.github/workflows/**',
+        '.github/renovate.json5',
+        '.github/scripts/verify-postfix-upgrade.sh',
+      ],
       automerge: false,
       labels: ['manual-review', 'ci-config'],
     },

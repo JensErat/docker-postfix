@@ -6,18 +6,22 @@ name: Renovate (dry-run)
 # with the `ci-success` check required.
 #
 # Required repository secrets (used only here, never in pull_request builds):
-#   RENOVATE_APP_ID          - GitHub App ID with Contents: read access
+#   RENOVATE_APP_ID          - repository-scoped GitHub App ID
 #   RENOVATE_APP_PRIVATE_KEY - PEM private key for that GitHub App
+# The installation must grant the read-only permissions requested below:
+# Contents, Issues, Pull requests, and Checks. No write permissions are requested.
 # The App token is used for authenticated reads and rate limits during the
 # dry run. Checkout uses persist-credentials:false so no token is left in .git.
+# Post-upgrade commands are denied by default; the exact resolved command is
+# allowed in global CLI config below. See docs/renovate.md before enabling live
+# updates or changing any external App or branch-protection setting.
 
 on:
   schedule:
     - cron: '17 4 * * 1'
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: renovate-dry-run
@@ -27,28 +31,41 @@ jobs:
   dry-run:
     name: Validate config and dry-run
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - name: Validate Renovate configuration
+        run: >-
+          npx --yes --package renovate@44.170.0
+          renovate-config-validator .github/renovate.json5
+      - name: Exercise checksum updater without credentials
+        run: sh tests/verify-postfix-upgrade.sh
       - name: Issue GitHub App token
         id: app-token
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.RENOVATE_APP_ID }}
           private-key: ${{ secrets.RENOVATE_APP_PRIVATE_KEY }}
-      - name: Validate Renovate configuration
-        run: >-
-          npx --yes --package renovate@44.170.0
-          renovate-config-validator .github/renovate.json5
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: read
+          permission-issues: read
+          permission-pull-requests: read
+          permission-checks: read
       - name: Run Renovate dry run
         env:
           RENOVATE_TOKEN: ${{ steps.app-token.outputs.token }}
-          LOG_LEVEL: info
+          # Debug logs retain the compiled post-upgrade command and its result
+          # as dry-run evidence without enabling any repository writes.
+          LOG_LEVEL: debug
         run: >-
           npx --yes renovate@44.170.0
           --dry-run=full
           --platform=github
           --token="$RENOVATE_TOKEN"
+          --allowed-commands='^sh \.github/scripts/verify-postfix-upgrade\.sh [0-9]+\.[0-9]+\.[0-9]+ versions/postfix\.json$'
           JensErat/docker-postfix
