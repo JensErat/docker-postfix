@@ -18,7 +18,32 @@ image=${2:?usage: e2e-for-version.sh <version> <image-ref>}
 tmp_root=${TMPDIR:-/tmp}
 [ -d /tmp/opencode ] && tmp_root=/tmp/opencode
 tmp=$(mktemp -d "$tmp_root/postfix-e2e-version.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT INT TERM
+child_pid=
+child_group=false
+
+cleanup() {
+    trap '' INT TERM
+    rm -rf "$tmp"
+}
+
+forward_signal() {
+    signal=$1
+    status=$2
+    trap '' INT TERM
+    if [ -n "$child_pid" ]; then
+        if [ "$child_group" = true ]; then
+            kill -"$signal" "-$child_pid" >/dev/null 2>&1 || true
+        else
+            kill -"$signal" "$child_pid" >/dev/null 2>&1 || true
+        fi
+        wait "$child_pid" 2>/dev/null || true
+    fi
+    exit "$status"
+}
+
+trap cleanup EXIT
+trap 'forward_signal INT 130' INT
+trap 'forward_signal TERM 143' TERM
 
 mkdir -p "$tmp/scripts" "$tmp/versions" "$tmp/tests" "$tmp/config" "$tmp/keys"
 cp "$repo/scripts/manifest.py" "$tmp/scripts/manifest.py"
@@ -50,4 +75,14 @@ with open(destination, "w", encoding="utf-8") as handle:
 PY
 
 cd "$tmp"
-sh tests/e2e.sh "$image"
+# A separate process group lets the wrapper forward Ctrl-C/TERM to the harness
+# and every foreground probe it is waiting on. The inner EXIT trap then removes
+# its containers, sink, network and volumes before this wrapper removes $tmp.
+if command -v setsid >/dev/null 2>&1; then
+    child_group=true
+    setsid sh tests/e2e.sh "$image" &
+else
+    sh tests/e2e.sh "$image" &
+fi
+child_pid=$!
+wait "$child_pid"
