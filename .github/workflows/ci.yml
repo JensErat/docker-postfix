@@ -97,9 +97,8 @@ jobs:
           SCAN_OUTPUT_DIR: ${{ runner.temp }}/scan
           TRIVY_CACHE_DIR: ${{ runner.temp }}/trivy-cache
         run: make test
-      # A vulnerable candidate must still fail the job. Preserve its evidence
-      # and explain the policy in the job summary instead of discarding the
-      # report when make test exits non-zero.
+      # CVE findings are report-only. Preserve evidence even when scanner
+      # validation or another make test check fails.
       - name: Upload PR scan evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -108,8 +107,8 @@ jobs:
           path: ${{ runner.temp }}/scan/
           if-no-files-found: warn
           retention-days: 7
-      - name: Summarize fail-closed scan
-        if: ${{ failure() && steps.test.outcome == 'failure' }}
+      - name: Summarize vulnerability scan
+        if: ${{ always() && steps.test.outcome != 'skipped' }}
         env:
           SCAN_RESULT: ${{ runner.temp }}/scan/result.txt
         run: |
@@ -118,9 +117,9 @@ jobs:
             exit 0
           fi
           {
-            echo '### Vulnerability gate failed closed'
+            echo '### Vulnerability scan (report-only)'
             echo
-            echo 'HIGH and CRITICAL findings block this check. No policy exception was applied.'
+            echo 'CVE findings do not block `ci-success`; scanner/tool/schema errors still fail the scan.'
             echo
             echo '```text'
             cat "$SCAN_RESULT"

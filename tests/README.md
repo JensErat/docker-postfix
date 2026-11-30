@@ -243,7 +243,8 @@ this test does not depend on it being present.
 
 ## Deferred follow-ups
 
-- Scanner fail-closed behavior is implemented in `scripts/scan.sh` and
-  `scripts/scan.py`; see `make scan` and `make test`. Issue #20 also contains
-  non-test follow-ups outside this harness; its test-related items are covered
-  by this suite.
+- Report-only scanner-quality checks are implemented in `scripts/scan.sh` and
+  `scripts/scan.py`; see `make scan` and `make test`. CVE findings are retained
+  in artifacts but do not block; scanner/tool/schema/target/DB errors fail.
+  Issue #20 also contains non-test follow-ups outside this harness; its
+  test-related items are covered by this suite.

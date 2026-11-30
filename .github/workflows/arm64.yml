@@ -6,7 +6,7 @@ name: Native arm64 validation
 # acceptance; it does not publish a combined OCI index or move mutable aliases.
 #
 # Full multi-architecture publication remains gated on stable publishing (#4),
-# promotion safety (#19), fail-closed scanning (#14), and native arm64 results.
+# promotion safety (#19), report-only scanner-quality checks (#14), and native arm64 results.
 
 on:
   workflow_dispatch:

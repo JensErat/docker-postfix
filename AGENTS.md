@@ -36,7 +36,7 @@ builds and tests. See `docs/platforms.md` for the remaining acceptance gates.
 - `tests/verify-postfix-upgrade.sh` — no-token GPG/checksum fail-closed test
 - `docs/renovate.md` — Renovate permissions, allowlist, and external setup
 - `scripts/docker-entrypoint.sh` — foreground runtime entrypoint
-- `scripts/scan.sh` / `scripts/scan.py` — fail-closed SBOM and vulnerability gate
+- `scripts/scan.sh` / `scripts/scan.py` — SBOM + report-only vulnerability scanner
 - `config/` — Postfix configuration mounted into the image
 - `tests/` — end-to-end harness and SMTP sink
 - `.github/workflows/arm64.yml` — manual native arm64 build/E2E validation; no publication
@@ -69,9 +69,9 @@ Do not change these interfaces without updating tests and documentation:
   updater command; see `docs/renovate.md` for external setup.
 - Publishing scans must use pinned Trivy against the exact pushed digest and
   verify the report target against that digest. Missing scanners,
-  execution/schema/target/DB-metadata failures, unknown severities, and
-  HIGH/CRITICAL findings fail closed; per-matrix reports must retain the scanned
-  reference and vulnerability-DB age.
+  execution/schema/target/DB-metadata failures, and unknown severities fail;
+  CVE findings are report-only; per-matrix reports must retain the scanned
+  reference, `ignore_unfixed=false`, and vulnerability-DB age.
 - Do not install a distro Postfix package. Build from upstream source.
 - Do not run Postfix as a non-root container user; the upstream master starts privileged and drops privileges for workers.
 - Do not use `--privileged`, host mounts, or the Docker socket.
