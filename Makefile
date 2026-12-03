@@ -44,6 +44,7 @@ check:
 	python3 scripts/check-upstream.py --self-test
 	python3 .github/scripts/matrix.py --self-test
 	python3 .github/scripts/check-renovate-allowlist.py
+	python3 .github/scripts/check-renovate-allowlist.py --self-test
 	python3 .github/scripts/publish-matrix.py --self-test
 	python3 .github/scripts/promote-tags.py --self-test
 	python3 .github/scripts/check-publish-workflow.py --self-test

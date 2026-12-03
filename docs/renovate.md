@@ -87,6 +87,36 @@ result as evidence when Renovate finds an update. If no update is available, the
 standalone test still proves the command path; it is not evidence that a live
 App token was accepted.
 
+## Dry-run evidence dispatches
+
+The workflow accepts two optional `workflow_dispatch` inputs for evidence
+gathering. Both are read-only and cannot enable live updates:
+
+| Input | Type | Purpose |
+| --- | --- | --- |
+| `base_branches` | string | Comma-separated existing non-default branches for Renovate to evaluate, for example a throwaway branch with a stale Postfix patch or base digest. |
+| `force_schedule` | boolean | Override the configured schedule window so a dispatch can evaluate updates at any time. |
+
+For example:
+
+```sh
+gh workflow run renovate.yml \
+  --repo JensErat/docker-postfix \
+  -f base_branches=renovate-sim-postfix \
+  -f force_schedule=true
+```
+
+The named branches must already exist. Put stale simulation state on throwaway
+branches, never on `main`. If Renovate does not honour the schedule force
+override, dispatch inside the configured window instead.
+
+`.github/scripts/check-renovate-allowlist.py --self-test` enforces the safety
+invariants: exactly one hard-coded `--dry-run=full`, empty global permissions,
+`contents: read` on the job, no live-mode input, `base_branches` as the only
+base-branch source, `force_schedule` overriding only the schedule, and the
+anchored post-upgrade allowlist. A mutation that relaxes any of these fails
+`make check` locally and in PR CI.
+
 ## Enabling live updates later
 
 Live Renovate is a separate maintainer decision. Before enabling it:
