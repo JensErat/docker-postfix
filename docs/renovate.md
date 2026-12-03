@@ -112,10 +112,11 @@ override, dispatch inside the configured window instead.
 
 `.github/scripts/check-renovate-allowlist.py --self-test` enforces the safety
 invariants: exactly one hard-coded `--dry-run=full`, empty global permissions,
-`contents: read` on the job, no live-mode input, `base_branches` as the only
-base-branch source, `force_schedule` overriding only the schedule, and the
-anchored post-upgrade allowlist. A mutation that relaxes any of these fails
-`make check` locally and in PR CI.
+`contents: read` on the job, no persisted credentials, a dry-run token sourced
+from the `app-token` step with all four `permission-*: read` inputs, no live-mode
+input, `base_branches` as the only base-branch source, `force_schedule`
+overriding only the schedule, and the anchored post-upgrade allowlist. A
+mutation that relaxes any of these fails `make check` locally and in PR CI.
 
 ## Enabling live updates later
 

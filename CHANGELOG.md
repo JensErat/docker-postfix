@@ -39,8 +39,9 @@ promotion creates or updates the release.
 ### Added
 
 - Optional Renovate dry-run dispatch inputs (`base_branches`, `force_schedule`)
-  for evidence runs against throwaway branches. Dry-run mode, permissions, and
-  the post-upgrade command allowlist stay hard-coded and contract-tested.
+  for evidence runs against throwaway branches. Dry-run mode, permissions, the
+  read-only App token plumbing, and the post-upgrade command allowlist stay
+  hard-coded and contract-tested.
 
 ### Fixed
 

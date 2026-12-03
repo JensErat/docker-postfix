@@ -83,6 +83,15 @@ def check_dry_run_contract(workflow: str) -> None:
     require("\npermissions: {}\n" in workflow, "Renovate workflow must keep global permissions empty")
     require("    permissions:\n      contents: read\n" in workflow, "Renovate job must keep contents: read")
     require("persist-credentials: false" in workflow, "Renovate checkout must not persist credentials")
+    require(
+        "RENOVATE_TOKEN: ${{ steps.app-token.outputs.token }}" in workflow,
+        "dry run must use the read-only App token from the app-token step",
+    )
+    for permission in ("contents", "issues", "pull-requests", "checks"):
+        require(
+            f"permission-{permission}: read" in workflow,
+            f"App token must request read-only {permission}",
+        )
 
     require("  workflow_dispatch:\n    inputs:\n" in workflow, "dispatch must declare evidence inputs")
     inputs_block = workflow.split("  workflow_dispatch:\n    inputs:\n", 1)[1].split(
@@ -187,6 +196,25 @@ def self_test(config: str, workflow: str) -> None:
     )
     expect_failure(
         config,
+        workflow.replace(
+            "RENOVATE_TOKEN: ${{ steps.app-token.outputs.token }}",
+            "RENOVATE_TOKEN: ${{ secrets.GITHUB_TOKEN }}",
+            1,
+        ),
+        "App token replaced with the workflow token",
+        "read-only App token from the app-token step",
+    )
+    for permission in ("contents", "issues", "pull-requests", "checks"):
+        expect_failure(
+            config,
+            workflow.replace(
+                f"permission-{permission}: read", f"permission-{permission}: write", 1
+            ),
+            f"{permission} App permission broadened",
+            f"read-only {permission}",
+        )
+    expect_failure(
+        config,
         workflow.replace("verify-postfix-upgrade\\.sh", "verify-postfix-upgrade\\.py", 1),
         "post-upgrade allowlist weakened",
         "does not fullmatch",
@@ -204,7 +232,7 @@ def main() -> int:
     resolved = check_all(config, workflow)
     if args == ["--self-test"]:
         self_test(config, workflow)
-        print("Renovate dry-run contract self-test passed (7 regressions rejected)")
+        print("Renovate dry-run contract self-test passed (12 regressions rejected)")
     else:
         print(f"Renovate allowlist matches: {resolved}")
     return 0
