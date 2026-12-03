@@ -314,6 +314,9 @@ source is unchanged and no shim ships in either runtime image.
   changelog, immutable tag, image digest, provenance/SBOM and scan links, and
   attaching `CHANGELOG.md`, `result.txt`, `sbom.json`, `vuln.json`, and
   `scan-metadata.json`. Only the `release` job receives `contents: write`.
+  Only the newest standard image is marked as the repository's latest GitHub
+  Release; dev and older releases opt out explicitly, so a dev image is never
+  shown as latest.
 
 ## Digest pinning and rollback
 

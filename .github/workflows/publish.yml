@@ -660,16 +660,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ matrix.version }}
           FLAVOR: ${{ matrix.flavor }}
+          LATEST: ${{ matrix.latest }}
         run: |
           set -eu
           suffix=""
           [ "$FLAVOR" = "dev" ] && suffix="-dev"
           release_tag="v${VERSION}${suffix}"
           scan_dir="$RUNNER_TEMP/scan"
+          if [ "$LATEST" = "true" ]; then
+            latest_flag="--latest"
+          else
+            latest_flag="--latest=false"
+          fi
           if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release edit "$release_tag" \
               --repo "$GITHUB_REPOSITORY" \
-              --notes-file "$RUNNER_TEMP/release-notes.md"
+              --notes-file "$RUNNER_TEMP/release-notes.md" \
+              "$latest_flag"
             gh release upload "$release_tag" \
               --repo "$GITHUB_REPOSITORY" \
               CHANGELOG.md \
@@ -684,7 +691,7 @@ jobs:
               --target "$GITHUB_SHA" \
               --title "$release_tag" \
               --notes-file "$RUNNER_TEMP/release-notes.md" \
-              --latest=false \
+              "$latest_flag" \
               CHANGELOG.md \
               "$scan_dir/result.txt" \
               "$scan_dir/sbom.json" \

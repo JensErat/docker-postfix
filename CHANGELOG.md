@@ -28,10 +28,24 @@ promotion creates or updates the release.
   version without the matching bump block fails `make check`.
 - The publish workflow validates the changelog against the parent commit before
   building, so a release cannot ship without an entry.
+- `matrix.latest` marks only the newest standard release as the GitHub
+  repository's latest release; dev and older releases explicitly opt out in both
+  the create and update paths.
 - Scheduled publishing disables Docker cache to refresh Debian packages without
   running `apt-get upgrade`, `apt-get dist-upgrade`, or `apt dist-upgrade`.
 
 ## [Unreleased]
+
+### Fixed
+
+- GitHub Releases now derive the `latest` marker from the publish matrix, so
+  only the newest standard image is marked latest and dev releases never are.
+
+### Postfix updates
+
+None.
+
+## [2026-12-03] - Release publishing and changelog carriage
 
 ### Added
 
