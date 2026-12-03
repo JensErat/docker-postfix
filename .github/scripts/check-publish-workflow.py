@@ -242,11 +242,39 @@ def check_workflow(workflow: str) -> None:
     )
     require("GH_TOKEN: ${{ github.token }}" in release, "release job must authenticate GitHub CLI")
     require("python3 scripts/release-notes.py" in release, "release job must generate notes from CHANGELOG.md")
+    release_step_def = next(
+        (item for item in steps(release) if "Create or update GitHub Release" in item),
+        None,
+    )
+    require(release_step_def is not None, "release job must define a GitHub Release step")
+    require(
+        input_value(release_step_def, "LATEST") == "${{ matrix.latest }}",
+        "release step must expose matrix.latest as LATEST",
+    )
+    release_run = release_step_def.split("run: |", 1)[1]
+    require(
+        'if [ "$LATEST" = "true" ]; then' in release_run,
+        "release step must derive the latest flag from LATEST",
+    )
+    require('latest_flag="--latest"' in release_run, "newest standard release must be marked latest")
+    require(
+        'latest_flag="--latest=false"' in release_run,
+        "dev and older releases must not be marked latest",
+    )
+
     update_branch, create_branch = release_update_create_branches(release)
     require("gh release edit" in update_branch, "existing-release branch must update release notes")
     require("gh release upload" in update_branch, "existing-release branch must upload release assets")
     require("--clobber" in update_branch, "existing-release branch must replace assets with --clobber")
     require("gh release create" in create_branch, "new-release branch must create GitHub Releases")
+    require(
+        '"$latest_flag"' in update_branch and "--latest" not in update_branch,
+        "existing-release update must pass the derived latest flag, not a hardcoded value",
+    )
+    require(
+        '"$latest_flag"' in create_branch and "--latest" not in create_branch,
+        "new-release create must pass the derived latest flag, not a hardcoded value",
+    )
     for asset in RELEASE_ASSETS:
         require(asset in update_branch, f"existing-release branch must attach {asset}")
         require(asset in create_branch, f"new-release branch must attach {asset}")
@@ -295,6 +323,11 @@ def self_test(workflow: str) -> None:
     )
 
     release = job_block(workflow, "release")
+    release_step_def = next(
+        (item for item in steps(release) if "Create or update GitHub Release" in item),
+        None,
+    )
+    require(release_step_def is not None, "self-test release step missing")
     require("      contents: write\n" in release, "release contents-write mutation did not apply")
     expect_mutation_failure(
         workflow.replace(release, release.replace("      contents: write\n", "      contents: read\n", 1), 1),
@@ -362,6 +395,56 @@ def self_test(workflow: str) -> None:
         "new-release branch must attach scan-metadata.json",
     )
 
+    latest_env = "          LATEST: ${{ matrix.latest }}\n"
+    require(latest_env in release_step_def, "LATEST env mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(
+            release_step_def, release_step_def.replace(latest_env, "", 1), 1
+        ),
+        "release latest matrix value removed",
+        "must expose matrix.latest as LATEST",
+    )
+
+    require(
+        'latest_flag="--latest"' in release_step_def,
+        "standard-latest mutation did not apply",
+    )
+    expect_mutation_failure(
+        workflow.replace(
+            release_step_def,
+            release_step_def.replace('latest_flag="--latest"', 'latest_flag="--latest=false"', 1),
+            1,
+        ),
+        "newest standard release not marked latest",
+        "newest standard release must be marked latest",
+    )
+
+    require(
+        'latest_flag="--latest=false"' in release_step_def,
+        "dev-not-latest mutation did not apply",
+    )
+    expect_mutation_failure(
+        workflow.replace(
+            release_step_def,
+            release_step_def.replace('latest_flag="--latest=false"', 'latest_flag="--latest"', 1),
+            1,
+        ),
+        "dev release marked latest",
+        "dev and older releases must not be marked latest",
+    )
+
+    expect_mutation_failure(
+        workflow.replace(update_branch, update_branch.replace('"$latest_flag"', "", 1), 1),
+        "existing-release update missing latest flag",
+        "existing-release update must pass the derived latest flag",
+    )
+
+    expect_mutation_failure(
+        workflow.replace(create_branch, create_branch.replace('"$latest_flag"', "", 1), 1),
+        "new-release create missing latest flag",
+        "new-release create must pass the derived latest flag",
+    )
+
     prepare = job_block(workflow, "prepare")
     require("fetch-depth: 2" in prepare, "fetch-depth mutation did not apply")
     expect_mutation_failure(
@@ -386,7 +469,7 @@ def main() -> int:
         return 1
 
     if sys.argv[1:] == ["--self-test"]:
-        print("publish workflow mutation self-test passed (12 regressions rejected)")
+        print("publish workflow mutation self-test passed (17 regressions rejected)")
     else:
         print("publish workflow credential, digest, and promotion checks passed")
     return 0
