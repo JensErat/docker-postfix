@@ -20,6 +20,17 @@ on:
   schedule:
     - cron: '17 4 * * 1'
   workflow_dispatch:
+    inputs:
+      base_branches:
+        description: 'Comma-separated non-default base branches to evaluate (dry-run evidence only)'
+        required: false
+        type: string
+        default: ''
+      force_schedule:
+        description: 'Evaluate updates outside the configured Renovate schedule (dry-run evidence only)'
+        required: false
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -62,10 +73,22 @@ jobs:
           # Debug logs retain the compiled post-upgrade command and its result
           # as dry-run evidence without enabling any repository writes.
           LOG_LEVEL: debug
-        run: >-
-          npx --yes renovate@44.170.0
-          --dry-run=full
-          --platform=github
-          --token="$RENOVATE_TOKEN"
-          --allowed-commands='^sh \.github/scripts/verify-postfix-upgrade\.sh [0-9]+\.[0-9]+\.[0-9]+ versions/postfix\.json$'
-          JensErat/docker-postfix
+          BASE_BRANCHES: ${{ inputs.base_branches }}
+          FORCE_SCHEDULE: ${{ inputs.force_schedule }}
+        run: |
+          set -eu
+          # Evidence-only overrides: select existing non-default branches and/or
+          # ignore the schedule window. Neither can relax dry-run mode, the
+          # read-only App token, or the post-upgrade command allowlist below.
+          if [ -n "$BASE_BRANCHES" ]; then
+            export RENOVATE_BASE_BRANCHES="$BASE_BRANCHES"
+          fi
+          if [ "$FORCE_SCHEDULE" = "true" ]; then
+            export RENOVATE_FORCE='{"schedule":["at any time"]}'
+          fi
+          npx --yes renovate@44.170.0 \
+            --dry-run=full \
+            --platform=github \
+            --token="$RENOVATE_TOKEN" \
+            --allowed-commands='^sh \.github/scripts/verify-postfix-upgrade\.sh [0-9]+\.[0-9]+\.[0-9]+ versions/postfix\.json$' \
+            JensErat/docker-postfix

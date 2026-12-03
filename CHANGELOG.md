@@ -36,6 +36,13 @@ promotion creates or updates the release.
 
 ## [Unreleased]
 
+### Added
+
+- Optional Renovate dry-run dispatch inputs (`base_branches`, `force_schedule`)
+  for evidence runs against throwaway branches. Dry-run mode, permissions, the
+  read-only App token plumbing, and the post-upgrade command allowlist stay
+  hard-coded and contract-tested.
+
 ### Fixed
 
 - GitHub Releases now derive the `latest` marker from the publish matrix, so
