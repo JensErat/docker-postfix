@@ -337,6 +337,20 @@ not invent a checksum: [`versions/postfix.json`](versions/postfix.json) records
 the verified SHA-256 for every supported release. `make build-all` rebuilds any
 supported version with its own recorded checksum.
 
+Maintainers can also request an explicit registry rollback by dispatching
+`publish.yml` with `rollback: true`, `rollback_digest` (a `sha256:...` target
+already present in the registry), `rollback_aliases` (a comma-separated list of
+mutable aliases), and `rollback_approval` set to the literal `ROLLBACK`. Rollback
+is accepted only from a non-dry-run `workflow_dispatch` on `refs/heads/main` at
+the current main head; off-main, dry-run, and partial-input dispatches are
+refused rather than silently turning into a build. It moves only the named
+aliases back to the target digest — the one backward path allowed, since normal
+promotion refuses backward movement — and uploads a `rollback-record-a<attempt>`
+audit artifact. A forward-moving target, unreadable or unversioned registry
+state, or missing approval fails closed; use normal promotion for newer targets.
+Publishing owns alias promotion: build, scan, and attestation jobs never move
+aliases; only the guarded promote and rollback jobs do.
+
 ## Security
 
 The master process starts as root and workers drop privileges; do not override
