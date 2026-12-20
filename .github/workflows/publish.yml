@@ -185,7 +185,7 @@ jobs:
           echo "matrix=$(jq -c . "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
           jq . "$RUNNER_TEMP/matrix.json"
       - name: Publish expected matrix artifact
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: publish-matrix-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/matrix.json
@@ -390,7 +390,7 @@ jobs:
       # binds reports to the scanned digest; result.txt records report-only CVEs.
       - name: Upload scan artifacts
         if: ${{ always() && !cancelled() && steps.scan.outcome != 'skipped' }}
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: scan-${{ matrix.key }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/scan/
@@ -428,7 +428,7 @@ jobs:
           python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["key"], d["unique"], d["digest"] or "<fake>")' \
             "$RUNNER_TEMP/digest.json"
       - name: Upload digest artifact
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digest-${{ matrix.key }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/digest.json
@@ -458,7 +458,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Download digest artifact
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: digest-${{ matrix.key }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/digest
@@ -539,13 +539,13 @@ jobs:
       # download action's generic failure.
       - name: Download expected matrix
         continue-on-error: true
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: publish-matrix-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/expected
       - name: Download digest artifacts
         continue-on-error: true
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: digest-*-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/digests
@@ -587,7 +587,7 @@ jobs:
             --record "$RUNNER_TEMP/promotion-record.json"
       - name: Upload promotion audit record
         if: ${{ always() }}
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: promotion-record-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/promotion-record.json
@@ -626,12 +626,12 @@ jobs:
         with:
           python-version: '3.15'
       - name: Download image digest
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: digest-${{ matrix.key }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/digest
       - name: Download scan evidence
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: scan-${{ matrix.key }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/scan
@@ -727,13 +727,13 @@ jobs:
           python-version: '3.15'
       - name: Download expected matrix
         continue-on-error: true
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: publish-matrix-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/expected
       - name: Download digest artifacts
         continue-on-error: true
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: digest-*-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/digests
@@ -764,7 +764,7 @@ jobs:
             --record "$RUNNER_TEMP/promotion-record.json"
       - name: Upload dry-run promotion record
         if: ${{ always() }}
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: promotion-dry-run-record-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/promotion-record.json
@@ -856,7 +856,7 @@ jobs:
             --record "$RUNNER_TEMP/rollback-record.json"
       - name: Upload rollback audit record
         if: ${{ always() }}
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rollback-record-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/rollback-record.json
