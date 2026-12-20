@@ -26,7 +26,7 @@ jobs:
   track:
     name: Record the failed run
     if: github.event.workflow_run.conclusion == 'failure'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       actions: read # gh run view

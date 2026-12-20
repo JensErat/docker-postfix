@@ -116,6 +116,15 @@
       "automerge": true
     },
     {
+      "description": "ubuntu-26.04 GitHub-hosted runners are not available for both amd64 and arm64 yet. Do not adopt a new Ubuntu runner image until BOTH architectures exist, so amd64 and arm64 jobs never run different Ubuntu versions. The group keeps a future re-enable to one PR covering ubuntu-24.04 and ubuntu-24.04-arm.",
+      "matchManagers": ["github-actions"],
+      "matchDatasources": ["github-runners"],
+      "matchDepTypes": ["github-runner"],
+      "matchDepNames": ["ubuntu"],
+      "groupName": "GitHub-hosted Ubuntu runner images",
+      "enabled": false
+    },
+    {
       "description": "Label every PR Renovate will merge itself. Must stay last so matchJsonata sees the accumulated automerge config.",
       "matchJsonata": ["automerge = true"],
       "addLabels": ["automerge"]
