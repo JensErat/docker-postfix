@@ -519,8 +519,39 @@ umask 022
 queue=/var/spool/postfix
 control=/tmp/stop-delivery-control
 trap '' HUP INT QUIT TERM PIPE
+# /proc/<pid>/stat is "pid (comm) state ppid pgid ...". comm is the process
+# name and may contain spaces and parentheses; it is parenthesized but not
+# quoted, so parse it with the last ')' instead of fixed-width fields.
+parse_proc_stat() {
+    # parse_proc_stat <stat-file>: sets stat_pid, stat_comm, stat_state,
+    # stat_ppid and stat_pgid. Returns non-zero for unreadable/malformed input.
+    IFS= read -r stat_line < "$1" || return 1
+    case $stat_line in
+        *')'*) ;;
+        *) return 1 ;;
+    esac
+    stat_pid=${stat_line%% *}
+    stat_comm=${stat_line#*(}
+    stat_comm=${stat_comm%)*}
+    stat_fields=${stat_line##*)}
+    # Word splitting is intentional: stat_fields is space-separated.
+    # shellcheck disable=SC2086
+    set -- $stat_fields
+    stat_state=${1:-}
+    # shellcheck disable=SC2034  # callers consume this as parser output
+    stat_ppid=${2:-}
+    stat_pgid=${3:-}
+    case $stat_pid:$stat_pgid in
+        *[!0-9:]*|:*|*:) return 1 ;;
+    esac
+    [ -n "$stat_state" ]
+}
 printf '%s\n' "$$" > "$queue/stop-delivery-fixture.pid"
-read -r self_pid self_comm self_state self_ppid self_pgid _ < "/proc/$$/stat"
+if ! parse_proc_stat "/proc/$$/stat"; then
+    printf '%s\n' "cannot parse /proc/$$/stat" >&2
+    exit 1
+fi
+self_pgid=$stat_pgid
 printf '%s\n' "$self_pgid" > "$queue/stop-delivery-fixture.pgid"
 while [ ! -f "$control/fixture-release" ]; do
     sleep 0.05
@@ -529,10 +560,10 @@ while :; do
     group_busy=0
     for stat in /proc/[0-9]*/stat; do
         [ -r "$stat" ] || continue
-        read -r fixture_pid fixture_comm fixture_state fixture_ppid fixture_pgid _ < "$stat" || continue
-        [ "$fixture_pgid" = "$self_pgid" ] || continue
-        [ "$fixture_pid" = "$$" ] && continue
-        case "$fixture_state" in
+        parse_proc_stat "$stat" || continue
+        [ "$stat_pgid" = "$self_pgid" ] || continue
+        [ "$stat_pid" = "$$" ] && continue
+        case "$stat_state" in
             Z|X) continue ;;
         esac
         group_busy=1
@@ -726,19 +757,61 @@ def process_rows():
     # container use namespace PIDs. Read /proc in the target namespace so the
     # fixture and master can be compared directly.
     script = '''
+# /proc/<pid>/stat is "pid (comm) state ppid pgid ...". comm is the process
+# name and may contain spaces and parentheses; it is parenthesized but not
+# quoted, so parse it with the last ')' instead of fixed-width fields.
+parse_proc_stat() {
+    # parse_proc_stat <stat-file>: sets stat_pid, stat_comm, stat_state,
+    # stat_ppid and stat_pgid. Returns non-zero for unreadable/malformed input.
+    IFS= read -r stat_line < "$1" || return 1
+    case $stat_line in
+        *')'*) ;;
+        *) return 1 ;;
+    esac
+    stat_pid=${stat_line%% *}
+    stat_comm=${stat_line#*(}
+    stat_comm=${stat_comm%)*}
+    stat_fields=${stat_line##*)}
+    # Word splitting is intentional: stat_fields is space-separated.
+    # shellcheck disable=SC2086
+    set -- $stat_fields
+    stat_state=${1:-}
+    # shellcheck disable=SC2034  # callers consume this as parser output
+    stat_ppid=${2:-}
+    stat_pgid=${3:-}
+    case $stat_pid:$stat_pgid in
+        *[!0-9:]*|:*|*:) return 1 ;;
+    esac
+    [ -n "$stat_state" ]
+}
 for stat in /proc/[0-9]*/stat; do
     [ -r "$stat" ] || continue
-    read -r pid comm state ppid pgid _ < "$stat" || continue
-    case "$state" in Z|X) continue ;; esac
-    printf '%s %s %s\\n' "$pid" "$pgid" "$comm"
+    parse_proc_stat "$stat" || continue
+    case "$stat_state" in Z|X) continue ;; esac
+    printf '%s %s %s\\n' "$stat_pid" "$stat_pgid" "$stat_comm"
 done
 '''
     output = require(["docker", "exec", container, "sh", "-c", script])
     rows = {}
+    malformed = []
     for line in output.splitlines():
-        fields = line.split()
-        if len(fields) >= 3:
-            rows[int(fields[0])] = (int(fields[1]), fields[2])
+        fields = line.split(None, 2)
+        if len(fields) != 3:
+            malformed.append(line)
+            continue
+        pid_text, pgid_text, comm = fields
+        try:
+            pid = int(pid_text)
+            pgid = int(pgid_text)
+        except ValueError:
+            malformed.append(line)
+            continue
+        rows[pid] = (pgid, comm)
+    if malformed:
+        print(
+            "warning: skipped malformed /proc stat rows: %r" % malformed,
+            file=sys.stderr,
+        )
     return rows
 
 
@@ -1166,7 +1239,7 @@ def client_exited():
     # reap another process's child.
     try:
         with open("/proc/%d/stat" % pid, encoding="ascii") as handle:
-            state = handle.read().split(") ", 1)[1].split()[0]
+            state = handle.read().rsplit(")", 1)[1].split()[0]
         return state in ("Z", "X")
     except (OSError, IndexError):
         return True
