@@ -275,7 +275,7 @@ jobs:
       - name: Build candidate image (live push)
         id: build_push
         if: ${{ needs.prepare.outputs.dry_run != 'true' && github.ref == 'refs/heads/main' }}
-        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           target: ${{ matrix.target }}
@@ -295,7 +295,7 @@ jobs:
       - name: Build candidate image (offline dry run)
         id: build_local
         if: ${{ needs.prepare.outputs.dry_run == 'true' }}
-        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           target: ${{ matrix.target }}
