@@ -54,9 +54,11 @@ check:
 		scripts/scan.sh \
 		tests/e2e.sh \
 		tests/e2e-tls.sh \
+		tests/e2e-proc-parse-self-test.sh \
 		tests/verify-postfix-upgrade.sh; do \
 		sh -n "$$script"; \
 	done
+	sh tests/e2e-proc-parse-self-test.sh
 	@set -eu; \
 	platform=linux/arm64; \
 	for target in build build-all; do \
