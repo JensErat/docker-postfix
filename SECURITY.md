@@ -36,13 +36,16 @@ project.
   `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, and `UNKNOWN` findings remain visible in
   per-matrix reports, unfixed findings are not excluded, local Trivy
   ignore/config files cannot hide findings, and `ignore_unfixed=false`.
-- Renovate's Postfix bump task verifies the new tarball's signature and pinned
-  signer and computes its SHA-256 before writing the manifest; a failed
-  verification leaves the manifest unchanged. Only the exact updater command is
-  allowed, and `tests/verify-postfix-upgrade.sh` exercises its success and
-  fail-closed paths without a token or network access. Renovate itself is
-  currently dry-run only, so no automated update is applied today. Its App token
-  permissions and required external setup are documented in
+- Renovate never executes repository code. It only bumps the `version` field in
+  the manifest; `.github/workflows/renovate-checksum.yml` downloads the new
+  tarball over HTTPS, verifies the detached signature against the pinned key and
+  `VALIDSIG` signer, and only then pushes the verified SHA-256 back to the
+  Renovate pull request branch. A failed verification leaves the manifest
+  unchanged. `tests/verify-postfix-upgrade.sh` exercises the success,
+  idempotency, and fail-closed paths without a token or network access.
+  Renovate runs from the organization's central instance, so its dry-run or
+  live mode is configured outside this repository. Its App token permissions and
+  required external setup are documented in
   [Renovate operations](docs/renovate.md).
 - The Linux 6.x `uname` shim used for older branches exists only in the build
   stage; neither runtime image contains it or the source tree.

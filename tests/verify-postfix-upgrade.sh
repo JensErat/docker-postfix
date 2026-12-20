@@ -1,7 +1,9 @@
 #!/bin/sh
-# No-token, no-network functional test for the Postfix checksum updater and
-# source downloader. Real GnuPG signatures are generated in a temporary home;
-# a curl shim supplies fixtures and rejects anything except HTTPS-only options.
+# No-token, no-network functional test for the inline Renovate checksum
+# workflow. The resolver and updater blocks are extracted from
+# .github/workflows/renovate-checksum.yml, real GnuPG signatures are generated
+# in a temporary home, and a curl shim supplies fixtures while rejecting
+# anything except HTTPS-only options.
 set -eu
 
 repo=$(
@@ -12,6 +14,9 @@ tmp_root=${TMPDIR:-/tmp}
 [ -d /tmp/opencode ] && tmp_root=/tmp/opencode
 work=$(mktemp -d "$tmp_root/postfix-upgrade-test.XXXXXX")
 gnupg=$work/gnupg
+workflow=$repo/.github/workflows/renovate-checksum.yml
+resolver=$work/bump-resolver.sh
+updater=$work/checksum-updater.sh
 version=3.11.999
 mirror=https://postfix.invalid/postfix-release
 manifest=$work/postfix.json
@@ -27,7 +32,7 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 
 fail() {
-    echo "checksum updater test failed: $*" >&2
+    echo "checksum workflow test failed: $*" >&2
     exit 1
 }
 
@@ -37,6 +42,42 @@ done
 
 # The test must not inherit credentials from a workflow or developer shell.
 unset RENOVATE_TOKEN GH_TOKEN GITHUB_TOKEN
+
+extract_block() {
+    marker=$1
+    output=$2
+    python3 - "$workflow" "$marker" "$output" <<'PY'
+import sys
+from pathlib import Path
+
+workflow, marker, output = sys.argv[1:4]
+begin = f"# BEGIN {marker}"
+end = f"# END {marker}"
+block = []
+capturing = False
+for line in Path(workflow).read_text(encoding="utf-8").splitlines():
+    stripped = line.strip()
+    if not capturing:
+        if stripped == begin:
+            capturing = True
+        continue
+    if stripped == end:
+        break
+    block.append(line)
+else:
+    raise SystemExit(f"missing {begin} or {end} in {workflow}")
+if not block:
+    raise SystemExit(f"empty {begin} block in {workflow}")
+indent = min(len(line) - len(line.lstrip()) for line in block if line.strip())
+Path(output).write_text(
+    "\n".join(line[indent:] if line.strip() else "" for line in block) + "\n",
+    encoding="utf-8",
+)
+PY
+}
+
+extract_block bump-resolver "$resolver"
+extract_block checksum-updater "$updater"
 
 mkdir -p "$gnupg" "$work/bin" "$work/fixtures/official"
 chmod 0700 "$gnupg"
@@ -73,6 +114,133 @@ gpg --batch --yes --local-user "$attacker_fingerprint" \
     --detach-sign --output "$attacker_signature" "$payload"
 sha256=$(sha256sum "$payload" | awk '{print $1}')
 
+# Two releases: only the 3.11 entry may be bumped by the resolver.
+cat > "$work/base.json" <<EOF
+{
+  "schemaVersion": 1,
+  "defaultBranch": "3.11",
+  "source": {
+    "baseUrl": "$mirror",
+    "gpgKey": "keys/wietse.gpg",
+    "gpgFingerprint": "$trusted_fingerprint"
+  },
+  "releases": [
+    {
+      "branch": "3.11",
+      "version": "3.11.8",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "supported": true
+    },
+    {
+      "branch": "3.10",
+      "version": "3.10.15",
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "supported": true
+    }
+  ]
+}
+EOF
+python3 - "$work/base.json" "$work/head.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+base_path, head_path = (Path(argument) for argument in sys.argv[1:3])
+head = json.loads(base_path.read_text(encoding="utf-8"))
+head["releases"][0]["version"] = "3.11.999"
+head_path.write_text(json.dumps(head, indent=2) + "\n", encoding="utf-8")
+PY
+
+mutate() {
+    name=$1
+    expression=$2
+    python3 - "$work/head.json" "$work/$name.json" "$expression" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+source, output, expression = sys.argv[1:4]
+data = json.loads(Path(source).read_text(encoding="utf-8"))
+namespace = {"data": data}
+exec(expression, namespace)
+Path(output).write_text(json.dumps(namespace["data"], indent=2) + "\n", encoding="utf-8")
+PY
+}
+
+run_resolver() {
+    name=$1
+    base=$2
+    head=$3
+    directory=$work/resolve-$name
+    rm -rf "$directory"
+    mkdir -p "$directory/versions"
+    cp "$base" "$directory/base.json"
+    cp "$head" "$directory/versions/postfix.json"
+    : > "$directory/output"
+    set +e
+    (
+        cd "$directory" &&
+            base_manifest=$directory/base.json \
+                GITHUB_OUTPUT=$directory/output \
+                sh "$resolver"
+    ) > "$directory/stdout" 2> "$directory/stderr"
+    status=$?
+    set -e
+    printf '%s' "$status"
+}
+
+expect_resolver_failure() {
+    name=$1
+    mutate "$name" "$2"
+    status=$(run_resolver "$name" "$work/base.json" "$work/$name.json")
+    [ "$status" -ne 0 ] || fail "resolver accepted $name"
+    [ ! -s "$work/resolve-$name/output" ] || fail "resolver wrote outputs for $name"
+    echo "ok - resolver rejects $name"
+}
+
+status=$(run_resolver success "$work/base.json" "$work/head.json")
+[ "$status" -eq 0 ] || {
+    cat "$work/resolve-success/stderr" >&2
+    fail 'resolver rejected a single patch bump'
+}
+for expected in \
+    'version=3.11.999' \
+    'base_sha256=0000000000000000000000000000000000000000000000000000000000000000' \
+    'mirror=https://postfix.invalid/postfix-release' \
+    'key_file=keys/wietse.gpg' \
+    "fingerprint=$trusted_fingerprint"; do
+    grep -Fx "$expected" "$work/resolve-success/output" >/dev/null || {
+        cat "$work/resolve-success/output" >&2
+        fail "resolver did not report $expected"
+    }
+done
+echo 'ok - resolver accepts exactly one patch bump'
+
+expect_resolver_failure support-policy 'data["releases"][0]["supported"] = False'
+expect_resolver_failure downgrade 'data["releases"][0]["version"] = "3.11.7"'
+status=$(run_resolver no-bump "$work/base.json" "$work/base.json")
+[ "$status" -ne 0 ] || fail 'resolver accepted an unchanged manifest'
+echo 'ok - resolver rejects no-bump'
+expect_resolver_failure source-change 'data["source"]["gpgFingerprint"] = "0" * 40'
+expect_resolver_failure two-bumps 'data["releases"][1]["version"] = "3.10.999"'
+expect_resolver_failure branch-mismatch 'data["releases"][0]["version"] = "3.12.999"'
+expect_resolver_failure removed-release 'del data["releases"][1]'
+
+# A checksum edit without a version bump is a human change, not Renovate's.
+python3 - "$work/base.json" "$work/checksum-only.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+source, output = (Path(argument) for argument in sys.argv[1:3])
+data = json.loads(source.read_text(encoding="utf-8"))
+data["releases"][0]["sha256"] = "2" * 64
+output.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+status=$(run_resolver checksum-only "$work/base.json" "$work/checksum-only.json")
+[ "$status" -ne 0 ] || fail 'resolver accepted a checksum-only change'
+echo 'ok - resolver rejects checksum-only'
+
 cat > "$work/manifest.original.json" <<EOF
 {
   "schemaVersion": 1,
@@ -92,6 +260,8 @@ cat > "$work/manifest.original.json" <<EOF
   ]
 }
 EOF
+base_sha256=0000000000000000000000000000000000000000000000000000000000000000
+cp "$work/manifest.original.json" "$manifest"
 
 cat > "$work/bin/curl" <<'EOF'
 #!/bin/sh
@@ -145,6 +315,9 @@ chmod 0755 "$work/bin/curl"
 
 run_updater() {
     PATH="$work/bin:$PATH" \
+        VERSION="$version" \
+        BASE_SHA256="$base_sha256" \
+        MANIFEST="$manifest" \
         POSTFIX_MIRROR="$mirror" \
         POSTFIX_KEYRING="$work/keyring.gpg" \
         POSTFIX_FINGERPRINT="$1" \
@@ -152,7 +325,7 @@ run_updater() {
         TEST_VERSION="$version" \
         TEST_FIXTURES="$work/fixtures" \
         TEST_CURL_LOG="$curl_log" \
-        sh "$repo/.github/scripts/verify-postfix-upgrade.sh" "$version" "$manifest"
+        sh "$updater"
 }
 
 run_fetch() {
@@ -215,6 +388,38 @@ run_fetch "$trusted_fingerprint" "$sha256" > "$work/fetch-success.out"
 [ "$(wc -l < "$curl_log")" -eq 4 ] || fail 'success path did not perform four HTTPS-only downloads'
 echo 'ok - trusted signature rewrites only the scratch checksum'
 
+# A second run must be a no-op: the workflow re-runs after its own push.
+cp "$manifest" "$work/manifest.updated.json"
+run_updater "$trusted_fingerprint" > "$work/idempotent.out"
+cmp -s "$work/manifest.updated.json" "$manifest" || fail 'second run changed the manifest again'
+grep -F 'checksum already verified' "$work/idempotent.out" >/dev/null || \
+    fail 'second run did not report an already verified checksum'
+echo 'ok - a repeated run is idempotent'
+
+# A checksum that is neither the base value nor the verified one is never
+# overwritten, even with a valid upstream signature.
+reset_manifest
+python3 - "$manifest" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+data = json.loads(path.read_text(encoding="utf-8"))
+data["releases"][0]["sha256"] = "2" * 64
+path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+cp "$manifest" "$work/manifest.unexpected.json"
+if run_updater "$trusted_fingerprint" > "$work/unexpected.out" 2> "$work/unexpected.err"; then
+    fail 'unexpected checksum unexpectedly succeeded'
+fi
+cmp -s "$work/manifest.unexpected.json" "$manifest" || fail 'unexpected checksum modified the manifest'
+grep -F 'refusing to overwrite unexpected checksum' "$work/unexpected.err" >/dev/null || {
+    cat "$work/unexpected.err" >&2
+    fail 'unexpected checksum did not report the expected failure'
+}
+echo 'ok - unexpected checksum is never overwritten'
+
 cp "$trusted_signature" "$work/trusted.gpg2"
 printf 'not a detached signature\n' > "$trusted_signature"
 expect_updater_failure tampered-signature "$trusted_fingerprint" 'GPG signature verification failed'
@@ -240,4 +445,4 @@ grep -F "unexpected upstream signer: $attacker_fingerprint" "$work/fetch-signer.
     fail 'downloader did not identify the wrong signer'
 echo 'ok - downloader rejects a wrong signer'
 
-echo 'Postfix updater and downloader functional tests passed (no token, no network)'
+echo 'Renovate checksum workflow and downloader functional tests passed (no token, no network)'

@@ -1,136 +1,84 @@
 # Renovate operations
 
-Renovate is configured in `.github/renovate.json5`, but the workflow in
-`.github/workflows/renovate.yml` always runs with `--dry-run=full`. It does not
-create, update, label, or merge pull requests. Live updates and automerge remain
-disabled until a maintainer explicitly approves them and the required external
-controls are in place.
+Renovate configuration lives at the repository root in `renovate.json`. The
+organization's central Renovate instance runs it; this repository does not run
+Renovate itself and has no scheduled Renovate workflow. The central instance
+owns credentials, scheduling, and its dry-run or live mode.
 
-## Required external setup
+## Configuration
 
-The scheduled and manually dispatched workflow needs a GitHub App installed on
-**only** `JensErat/docker-postfix`, with these repository secrets:
+`renovate.json` enables the `custom.regex`, `dockerfile`, and `github-actions`
+managers. The custom manager rewrites only the `version` field of a release in
+`versions/postfix.json`; it cannot add or remove a release, change `supported`,
+or otherwise alter support policy. A branch without an explicit rule is
+fail-closed (`allowedVersions: "/^$/"`), so adding a Postfix branch is a
+support-policy change that needs a human edit.
 
-- `RENOVATE_APP_ID`: the App ID.
-- `RENOVATE_APP_PRIVATE_KEY`: the App PEM private key.
+Automerge relies on branch protection requiring the stable `ci-success` check.
+Low-risk updates may automerge only after it passes; major/minor updates and CI
+or Renovate configuration changes always need manual review.
 
-For the current read-only dry run, the installation must grant:
+## Checksum updates without bot-executed scripts
 
-| Permission | Access | Why the dry run needs it |
-| --- | --- | --- |
-| Contents | Read | Clone the repository and read dependency files |
-| Issues | Read | Find the Dependency Dashboard inherited from `config:recommended` |
-| Pull requests | Read | Inspect existing Renovate pull requests |
-| Checks | Read | Evaluate status checks for the configured automerge rules |
+The shared Renovate instance never executes repository code. `renovate.json`
+configures no `postUpgradeTasks`, so no `allowedCommands` entry is required for
+this repository. Renovate only rewrites the `version` field.
 
-No write permission is required or requested. The workflow requests these
-permissions explicitly when it mints the installation token and limits the token
-to the current repository by owner and repository name.
-`actions/create-github-app-token` otherwise inherits every permission granted to
-the installation, so both the installation and the workflow inputs must stay
-least-privilege. The workflow's ordinary `GITHUB_TOKEN` has no workflow-wide
-permissions; only the dry-run job receives `contents: read` for checkout.
-Checkout does not persist credentials.
+`.github/workflows/renovate-checksum.yml` owns the matching checksum instead. It
+runs on a pull request from a same-repository branch named `renovate/...` that
+touches `versions/postfix.json`, and:
 
-These App settings and secrets are external to the repository and must be
-changed by a maintainer. Do not add them to pull-request workflows or expose them
-to untrusted code.
+1. Resolves the single bumped release against the merge base. It refuses
+   anything except exactly one increasing version bump: support flags, source
+   metadata, and the release-branch set must be unchanged.
+2. Downloads that exact source tarball and detached signature over HTTPS, with
+   redirects restricted to HTTPS as well.
+3. Binds GnuPG's `VALIDSIG` record to the pinned fingerprint from the base
+   manifest. A key merely present in the keyring is never accepted.
+4. Rewrites the manifest only when its checksum is still the base value, or
+   already equals the verified one. That keeps repeated runs idempotent and
+   never overwrites an unexpected checksum.
+5. Pushes the verified checksum to the Renovate branch with the App token, so
+   pull-request CI runs again on the new head.
 
-## Post-upgrade command allowlist
-
-Post-upgrade commands are blocked by default. `allowedCommands` is a
-**global-only** Renovate option and cannot be configured in the repository's
-`.github/renovate.json5`. The dry-run workflow therefore passes this exact
-anchored regular expression through the Renovate CLI:
-
-```text
-^sh \.github/scripts/verify-postfix-upgrade\.sh [0-9]+\.[0-9]+\.[0-9]+ versions/postfix\.json$
-```
-
-Renovate compiles `{{{newVersion}}}` before matching, so a proposed `3.11.9`
-resolves to:
-
-```sh
-sh .github/scripts/verify-postfix-upgrade.sh 3.11.9 versions/postfix.json
-```
-
-The expression permits only that script, one numeric three-component version,
-and the manifest path. It does not permit shell operators, extra arguments, or a
-different script. `.github/scripts/check-renovate-allowlist.py` runs from
-`make check`, extracts both values, substitutes `3.11.999` for
-`{{{newVersion}}}`, and requires `re.fullmatch` to succeed. A one-sided edit to
-either file therefore fails locally and in PR CI.
-
-The runner must provide `sh`, `curl`, GnuPG, Python 3, and `sha256sum`. The script
-allows only HTTPS for the initial download and every redirect. It verifies the
-detached signature, binds the pinned fingerprint to GnuPG's `VALIDSIG` record,
-and only then replaces the checksum for the matching manifest entry. A failed
-download, signature, fingerprint, or manifest check exits nonzero without
-rewriting the manifest.
+The job uses the `RENOVATE_APP_ID` and `RENOVATE_APP_PRIVATE_KEY` repository
+secrets and needs **Contents: write** on that App installation. Fork pull
+requests never receive them, and the job condition excludes everything except
+`renovate/...` branches. The App token is required because a push made with the
+workflow's `GITHUB_TOKEN` would not trigger another CI run. Changing Renovate's
+`branchPrefix` from the default `renovate/` requires updating that condition.
 
 ## Local validation
 
 No GitHub token or network access is needed for the focused functional test. It
-creates temporary signing keys, uses a curl shim to supply fixtures, and checks
-successful checksum rewriting plus tampered-signature, wrong-signer, and
-fingerprint-mismatch failures:
+extracts the inline resolver and updater from the workflow, creates temporary
+signing keys, uses a curl shim to supply fixtures, and checks the accepted patch
+bump plus rejected support-policy, downgrade, multi-bump, source-metadata, and
+branch-set changes. The updater checks cover successful checksum rewriting,
+idempotent re-runs, unexpected-checksum refusal, and tampered-signature,
+wrong-signer, and fingerprint-mismatch failures:
 
 ```sh
 sh tests/verify-postfix-upgrade.sh
-npx --yes --package renovate@44.170.0 renovate-config-validator .github/renovate.json5
+npx --yes --package renovate@44.170.0 renovate-config-validator renovate.json
 make check
 ```
 
-The same functional test runs in the Renovate workflow before the authenticated
-dry run. `LOG_LEVEL=debug` preserves the compiled post-upgrade command and its
-result as evidence when Renovate finds an update. If no update is available, the
-standalone test still proves the command path; it is not evidence that a live
-App token was accepted.
+The same functional test runs in the reusable build-test workflow before the
+build matrix.
 
-## Dry-run evidence dispatches
+## Live-update safety gates
 
-The workflow accepts two optional `workflow_dispatch` inputs for evidence
-gathering. Both are read-only and cannot enable live updates:
+Whether the central instance runs Renovate live is decided outside this
+repository. Before enabling live updates or automerge for this repository:
 
-| Input | Type | Purpose |
-| --- | --- | --- |
-| `base_branches` | string | Comma-separated existing non-default branches for Renovate to evaluate, for example a throwaway branch with a stale Postfix patch or base digest. |
-| `force_schedule` | boolean | Override the configured schedule window so a dispatch can evaluate updates at any time. |
-
-For example:
-
-```sh
-gh workflow run renovate.yml \
-  --repo JensErat/docker-postfix \
-  -f base_branches=renovate-sim-postfix \
-  -f force_schedule=true
-```
-
-The named branches must already exist. Put stale simulation state on throwaway
-branches, never on `main`. If Renovate does not honour the schedule force
-override, dispatch inside the configured window instead.
-
-`.github/scripts/check-renovate-allowlist.py --self-test` enforces the safety
-invariants: exactly one hard-coded `--dry-run=full`, empty global permissions,
-`contents: read` on the job, no persisted credentials, a dry-run token sourced
-from the `app-token` step with all four `permission-*: read` inputs, no live-mode
-input, `base_branches` as the only base-branch source, `force_schedule`
-overriding only the schedule, and the anchored post-upgrade allowlist. A
-mutation that relaxes any of these fails `make check` locally and in PR CI.
-
-## Enabling live updates later
-
-Live Renovate is a separate maintainer decision. Before enabling it:
-
-1. Review and explicitly grant only the write permissions required by the chosen
-   Renovate workflow; do not reuse the dry-run token policy unchanged.
+1. Grant only the write permissions the central instance needs, including
+   Contents: write for the checksum workflow that pushes Renovate branches.
 2. Require the stable `ci-success` check on the target branch and configure the
    repository's squash-merge policy.
-3. Prove a Postfix patch update refreshes its verified checksum, a simulated E2E
-   failure blocks automerge, and major/minor or support-policy changes still
-   require review.
-4. Keep the exact `allowedCommands` entry in the administrator-controlled global
-   configuration. Do not weaken it to allow arbitrary post-upgrade commands.
-
-Until those steps have evidence, keep `--dry-run=full` and do not change branch
-protection as part of a dependency-update change.
+3. Prove a Postfix patch update receives its verified checksum commit, a
+   simulated E2E failure blocks automerge, and major/minor or support-policy
+   changes still require review.
+4. Confirm the checksum job never runs for fork pull requests or branches
+   outside `renovate/...`, and keep the bot configuration free of post-upgrade
+   commands.

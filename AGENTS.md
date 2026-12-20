@@ -30,11 +30,11 @@ builds and tests. See `docs/platforms.md` for the remaining acceptance gates.
 - `scripts/manifest.py` — manifest reader/validator and build-matrix source
 - `scripts/tags.py` — SemVer-compatible tag generator
 - `scripts/fetch-postfix.sh` — HTTPS-only signed source downloader
-- `.github/scripts/verify-postfix-upgrade.sh` — Renovate checksum updater
 - `.github/scripts/flavor_targets.py` — shared CI/publishing flavor-target map
-- `.github/scripts/check-renovate-allowlist.py` — command/regex consistency check
+- `.github/workflows/renovate-checksum.yml` — CI-owned Postfix checksum verification
+- `renovate.json` — root Renovate configuration for the central instance
 - `tests/verify-postfix-upgrade.sh` — no-token GPG/checksum fail-closed test
-- `docs/renovate.md` — Renovate permissions, allowlist, and external setup
+- `docs/renovate.md` — Renovate configuration, checksum workflow, and live-update gates
 - `scripts/docker-entrypoint.sh` — foreground runtime entrypoint
 - `scripts/scan.sh` / `scripts/scan.py` — SBOM + report-only vulnerability scanner
 - `scripts/release-notes.py` — GitHub Release notes from `CHANGELOG.md` + image digest
@@ -66,9 +66,11 @@ Do not change these interfaces without updating tests and documentation:
 - Keep GPG and SHA-256 verification fail-closed. Source downloads and redirects
   must remain HTTPS-only; bind signature checks to the signer's `VALIDSIG`
   fingerprint, not merely to a key present in the keyring.
-- Keep Renovate dry-run until live-update safety gates pass. Request explicit
-  least-privilege App token permissions and allow only the exact checksum
-  updater command; see `docs/renovate.md` for external setup.
+- Renovate runs from the organization's central instance: keep its
+  configuration in the root `renovate.json`, never add post-upgrade commands
+  (checksum updates run in `.github/workflows/renovate-checksum.yml`), and do
+  not rely on automerge before `ci-success` is required on the target branch.
+  See `docs/renovate.md` for the live-update safety gates.
 - Publishing scans must use pinned Trivy against the exact pushed digest and
   verify the report target against that digest. Missing scanners,
   execution/schema/target/DB-metadata failures, and unknown severities fail;
