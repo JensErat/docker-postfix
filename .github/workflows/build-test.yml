@@ -49,7 +49,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
-          python-version: '3.12'
+          python-version: '3.15'
       - name: Resolve manifest source build args
         id: source
         run: |
@@ -91,7 +91,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
-          python-version: '3.12'
+          python-version: '3.15'
       - name: Validate manifest
         run: python3 scripts/manifest.py check
       - name: Build image for this matrix version
