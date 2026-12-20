@@ -44,6 +44,8 @@
 
   // Only the "version" field is rewritten. This manager cannot add or remove
   // a release entry, change "supported", or otherwise alter support policy.
+  // The matching checksum is pinned afterwards by
+  // .github/workflows/renovate-checksum.yml, never by the Renovate bot.
   customManagers: [
     {
       customType: 'regex',
@@ -107,24 +109,6 @@
     },
 
     {
-      // `allowedCommands` is global-only, so it cannot be set in this repository
-      // config. The dry-run workflow supplies the regex; `make check` extracts
-      // both values and proves the resolved command matches with re.fullmatch.
-      // The runner must provide sh, curl, gnupg, python3 and sha256sum. The
-      // script verifies the pinned upstream signer and writes the checksum only
-      // after verification succeeds. See docs/renovate.md for external setup.
-      description: 'Verify upstream signature and checksum before a Postfix bump',
-      matchManagers: ['custom.regex'],
-      postUpgradeTasks: {
-        commands: [
-          'sh .github/scripts/verify-postfix-upgrade.sh {{{newVersion}}} versions/postfix.json',
-        ],
-        fileFilters: ['versions/postfix.json'],
-        executionMode: 'update',
-      },
-    },
-
-    {
       description: 'Low-risk updates may automerge only after ci-success',
       matchUpdateTypes: ['patch', 'pin', 'pinDigest', 'digest'],
       automerge: true,
@@ -141,7 +125,6 @@
       matchFileNames: [
         '.github/workflows/**',
         '.github/renovate.json5',
-        '.github/scripts/verify-postfix-upgrade.sh',
       ],
       automerge: false,
       labels: ['manual-review', 'ci-config'],

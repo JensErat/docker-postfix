@@ -239,16 +239,16 @@ source is unchanged and no shim ships in either runtime image.
   manifest.
 - **Renovate** is configured for patch/digest updates, pinned base images and
   GitHub Actions, and Postfix version bumps. A custom manager changes only the
-  `version` field; `postUpgradeTasks` verifies the new tarball's GPG signature
-  and pinned signer before computing and writing the SHA-256. The runner allows
-  only the exact updater command. Adding a new branch is blocked by an explicit
+  `version` field, and the shared bot instance runs no repository scripts: no
+  post-upgrade command is configured. `.github/workflows/renovate-checksum.yml`
+  verifies the new tarball's GPG signature and pinned signer, then pushes the
+  SHA-256 to the Renovate branch. Adding a new branch is blocked by an explicit
   fail-closed rule. The scheduled workflow always passes `--dry-run=full`: no PRs
   are created or automerged today. Its App token requests only read access to
   Contents, Issues, Pull requests, and Checks. See
-  [Renovate operations](docs/renovate.md) for required external App permissions,
-  the command allowlist, and local validation. Enabling live Renovate and its
-  dormant automerge rules is a separate decision requiring branch protection
-  with `ci-success` required.
+  [Renovate operations](docs/renovate.md) for required external App permissions
+  and local validation. Enabling live Renovate and its dormant automerge rules
+  is a separate decision requiring branch protection with `ci-success` required.
 - **Publishing to GHCR** is implemented in `.github/workflows/publish.yml` but
   triggers only on `main`, a daily schedule, or manual dispatch. Each build job
   pushes one immutable run-scoped tag; `promote-tags.py` moves aliases only after

@@ -32,48 +32,54 @@ least-privilege. The workflow's ordinary `GITHUB_TOKEN` has no workflow-wide
 permissions; only the dry-run job receives `contents: read` for checkout.
 Checkout does not persist credentials.
 
+Once live Renovate is enabled, `.github/workflows/renovate-checksum.yml` also
+needs **Contents: write** from the same App (see below). The dry-run workflow
+does not request it.
+
 These App settings and secrets are external to the repository and must be
 changed by a maintainer. Do not add them to pull-request workflows or expose them
 to untrusted code.
 
-## Post-upgrade command allowlist
+## Checksum updates without bot-executed scripts
 
-Post-upgrade commands are blocked by default. `allowedCommands` is a
-**global-only** Renovate option and cannot be configured in the repository's
-`.github/renovate.json5`. The dry-run workflow therefore passes this exact
-anchored regular expression through the Renovate CLI:
+The shared Renovate bot instance never executes repository code.
+`.github/renovate.json5` configures no `postUpgradeTasks`, and no
+`allowedCommands` entry exists. Renovate only rewrites the `version` field of a
+release through the custom regex manager; it cannot add or remove a release,
+change `supported`, or alter support policy.
 
-```text
-^sh \.github/scripts/verify-postfix-upgrade\.sh [0-9]+\.[0-9]+\.[0-9]+ versions/postfix\.json$
-```
+`.github/workflows/renovate-checksum.yml` owns the matching checksum instead. It
+runs on a pull request from a same-repository branch named `renovate/...` that
+touches `versions/postfix.json`, and:
 
-Renovate compiles `{{{newVersion}}}` before matching, so a proposed `3.11.9`
-resolves to:
+1. Resolves the single bumped release against the merge base. It refuses
+   anything except exactly one increasing version bump: support flags, source
+   metadata, and the release-branch set must be unchanged.
+2. Downloads that exact source tarball and detached signature over HTTPS, with
+   redirects restricted to HTTPS as well.
+3. Binds GnuPG's `VALIDSIG` record to the pinned fingerprint from the base
+   manifest. A key merely present in the keyring is never accepted.
+4. Rewrites the manifest only when its checksum is still the base value, or
+   already equals the verified one. That keeps repeated runs idempotent and
+   never overwrites an unexpected checksum.
+5. Pushes the verified checksum to the Renovate branch with the App token, so
+   pull-request CI runs again on the new head.
 
-```sh
-sh .github/scripts/verify-postfix-upgrade.sh 3.11.9 versions/postfix.json
-```
-
-The expression permits only that script, one numeric three-component version,
-and the manifest path. It does not permit shell operators, extra arguments, or a
-different script. `.github/scripts/check-renovate-allowlist.py` runs from
-`make check`, extracts both values, substitutes `3.11.999` for
-`{{{newVersion}}}`, and requires `re.fullmatch` to succeed. A one-sided edit to
-either file therefore fails locally and in PR CI.
-
-The runner must provide `sh`, `curl`, GnuPG, Python 3, and `sha256sum`. The script
-allows only HTTPS for the initial download and every redirect. It verifies the
-detached signature, binds the pinned fingerprint to GnuPG's `VALIDSIG` record,
-and only then replaces the checksum for the matching manifest entry. A failed
-download, signature, fingerprint, or manifest check exits nonzero without
-rewriting the manifest.
+The job uses the same `RENOVATE_APP_*` secrets. Fork pull requests never receive
+them, and the job condition excludes everything except `renovate/...` branches.
+The App token is required because a push made with the workflow's
+`GITHUB_TOKEN` would not trigger another CI run. Changing Renovate's
+`branchPrefix` from the default `renovate/` requires updating that condition.
 
 ## Local validation
 
 No GitHub token or network access is needed for the focused functional test. It
-creates temporary signing keys, uses a curl shim to supply fixtures, and checks
-successful checksum rewriting plus tampered-signature, wrong-signer, and
-fingerprint-mismatch failures:
+extracts the inline resolver and updater from the workflow, creates temporary
+signing keys, uses a curl shim to supply fixtures, and checks the accepted patch
+bump plus rejected support-policy, downgrade, multi-bump, source-metadata, and
+branch-set changes. The updater checks cover successful checksum rewriting,
+idempotent re-runs, unexpected-checksum refusal, and tampered-signature,
+wrong-signer, and fingerprint-mismatch failures:
 
 ```sh
 sh tests/verify-postfix-upgrade.sh
@@ -81,25 +87,26 @@ npx --yes --package renovate@44.170.0 renovate-config-validator .github/renovate
 make check
 ```
 
-The same functional test runs in the Renovate workflow before the authenticated
-dry run. `LOG_LEVEL=debug` preserves the compiled post-upgrade command and its
-result as evidence when Renovate finds an update. If no update is available, the
-standalone test still proves the command path; it is not evidence that a live
-App token was accepted.
+The same functional test runs in the reusable build-test workflow before the
+build matrix. With live Renovate, `LOG_LEVEL=debug` in the dry-run workflow still
+records what Renovate would change, but it is no longer evidence for a
+post-upgrade command, because none is configured.
 
 ## Enabling live updates later
 
 Live Renovate is a separate maintainer decision. Before enabling it:
 
-1. Review and explicitly grant only the write permissions required by the chosen
-   Renovate workflow; do not reuse the dry-run token policy unchanged.
+1. Review and explicitly grant only the write permissions required by the
+   chosen workflow, including Contents: write for the checksum push; do not
+   reuse the dry-run token policy unchanged.
 2. Require the stable `ci-success` check on the target branch and configure the
    repository's squash-merge policy.
-3. Prove a Postfix patch update refreshes its verified checksum, a simulated E2E
-   failure blocks automerge, and major/minor or support-policy changes still
-   require review.
-4. Keep the exact `allowedCommands` entry in the administrator-controlled global
-   configuration. Do not weaken it to allow arbitrary post-upgrade commands.
+3. Prove a Postfix patch update receives its verified checksum commit, a
+   simulated E2E failure blocks automerge, and major/minor or support-policy
+   changes still require review.
+4. Confirm the checksum job never runs for fork pull requests or branches
+   outside `renovate/...`, and keep the bot configuration free of post-upgrade
+   commands.
 
 Until those steps have evidence, keep `--dry-run=full` and do not change branch
 protection as part of a dependency-update change.

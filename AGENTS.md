@@ -28,11 +28,10 @@ Use `docker buildx` for publishing work. Use plain `make build` for local iterat
 - `scripts/manifest.py` — manifest reader/validator and build-matrix source
 - `scripts/tags.py` — SemVer-compatible tag generator
 - `scripts/fetch-postfix.sh` — HTTPS-only signed source downloader
-- `.github/scripts/verify-postfix-upgrade.sh` — Renovate checksum updater
 - `.github/scripts/flavor_targets.py` — shared CI/publishing flavor-target map
-- `.github/scripts/check-renovate-allowlist.py` — command/regex consistency check
+- `.github/workflows/renovate-checksum.yml` — CI-owned Postfix checksum verification
 - `tests/verify-postfix-upgrade.sh` — no-token GPG/checksum fail-closed test
-- `docs/renovate.md` — Renovate permissions, allowlist, and external setup
+- `docs/renovate.md` — Renovate permissions, checksum workflow, and external setup
 - `scripts/docker-entrypoint.sh` — foreground runtime entrypoint
 - `config/` — Postfix configuration mounted into the image
 - `tests/` — end-to-end harness and SMTP sink
@@ -59,9 +58,10 @@ Do not change these interfaces without updating tests and documentation:
 - Keep GPG and SHA-256 verification fail-closed. Source downloads and redirects
   must remain HTTPS-only; bind signature checks to the signer's `VALIDSIG`
   fingerprint, not merely to a key present in the keyring.
-- Keep Renovate dry-run until live-update safety gates pass. Request explicit
-  least-privilege App token permissions and allow only the exact checksum
-  updater command; see `docs/renovate.md` for external setup.
+- Keep Renovate dry-run until live-update safety gates pass. Never add
+  post-upgrade commands to the Renovate config: checksum updates run in
+  `.github/workflows/renovate-checksum.yml`. Request explicit least-privilege
+  App token permissions; see `docs/renovate.md` for external setup.
 - Do not install a distro Postfix package. Build from upstream source.
 - Do not run Postfix as a non-root container user; the upstream master starts privileged and drops privileges for workers.
 - Do not use `--privileged`, host mounts, or the Docker socket.
