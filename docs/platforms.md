@@ -110,6 +110,15 @@ A successful run produces an `arm64-validation` check for that workflow run. It
 is intentionally not part of the pull-request `ci-success` aggregate and does
 not authorize publication.
 
+## Runner image parity
+
+Workflows pin explicit Ubuntu images: `ubuntu-24.04` for amd64 jobs and
+`ubuntu-24.04-arm` for arm64 jobs. Both architectures must run the same Ubuntu
+release, so Renovate updates of the `ubuntu` runner are disabled and grouped:
+Ubuntu 26.04 stays blocked until GitHub publishes **both** `ubuntu-26.04` and
+`ubuntu-26.04-arm`. `.github/scripts/check-runner-parity.py` (run by
+`make check`) rejects `ubuntu-latest` and any amd64/arm64 version mismatch.
+
 ## Remaining gates
 
 Full issue #6 acceptance and combined-index promotion remain blocked on all of
