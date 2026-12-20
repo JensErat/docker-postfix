@@ -1,0 +1,83 @@
+name: CI failure tracker
+
+# Every failed run of a tracked workflow lands in one issue: the first
+# failure opens it, later ones append a comment. The issue is closed by hand
+# after triage, never automatically - a failure must not disappear.
+#
+# The reusable build-test workflow is not listed: it runs inside the caller's
+# CI run, so its failures already surface as a failed CI run.
+on:
+  workflow_run:
+    workflows:
+      - CI
+      - Publish images
+      - Upstream support audit
+      - Renovate checksum
+      - Native arm64 validation
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: ci-failure-tracker
+  cancel-in-progress: false
+
+jobs:
+  track:
+    name: Record the failed run
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read # gh run view
+      issues: write # create and comment on the tracking issue
+    steps:
+      - name: Open the tracking issue or append to it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          WORKFLOW: ${{ github.event.workflow_run.name }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          EVENT: ${{ github.event.workflow_run.event }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+        run: |
+          set -euo pipefail
+          marker="ci-failure:${RUN_ID}:${RUN_ATTEMPT}"
+
+          gh label create ci-failure --force
+          issue=$(gh issue list --label ci-failure --state open --json number \
+            --jq '.[0].number // empty')
+          if [ -z "${issue}" ]; then
+            issue=$(gh issue create --label ci-failure \
+              --title "[CI] Failed pipeline runs" \
+              --body "Every failed workflow run is appended here. Close this issue only after the failure has been triaged." \
+              | grep -oE '[0-9]+$')
+          fi
+
+          # Reruns and duplicate events must not record the same run twice.
+          if gh api "repos/${GH_REPO}/issues/${issue}/comments" --paginate \
+              --jq '.[].body' | grep -qF "<!-- ${marker} -->"; then
+            echo "run ${RUN_ID} attempt ${RUN_ATTEMPT} is already recorded in #${issue}"
+            exit 0
+          fi
+
+          pr=""
+          if [ -n "${PR_NUMBER}" ]; then pr=" (PR #${PR_NUMBER})"; fi
+          attempt=""
+          if [ "${RUN_ATTEMPT}" != "1" ]; then attempt=" (attempt ${RUN_ATTEMPT})"; fi
+          failed=$(gh run view "${RUN_ID}" --repo "${GH_REPO}" --json jobs \
+            --jq '[.jobs[] | select(.conclusion == "failure") | .name] | join(", ")')
+          if [ -z "${failed}" ]; then failed="not reported"; fi
+
+          body=$(cat <<EOF
+          <!-- ${marker} -->
+          **${WORKFLOW}** failed${pr} on \`${BRANCH}\` at \`${SHA:0:7}\`${attempt} (${EVENT})
+          - Run: ${RUN_URL}
+          - Failed jobs: ${failed}
+          EOF
+          )
+          gh issue comment "${issue}" --body "${body}"
