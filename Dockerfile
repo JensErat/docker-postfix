@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.29
 # BASE_IMAGE is a multi-architecture OCI index digest. BuildKit selects the
 # requested target platform for both stages. Do not switch these stages to
 # BUILDPLATFORM: Postfix and its runtime libraries must be built and packaged
