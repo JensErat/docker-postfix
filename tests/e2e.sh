@@ -174,12 +174,48 @@ start_sink() {
 }
 
 wait_for_postfix() {
-    python3 - "$1" "${POSTFIX_START_TIMEOUT:-30}" <<'PY'
+    # wait_for_postfix <container-name> <phase-label>
+    # The label identifies which e2e phase a startup failure belongs to.
+    python3 - "$1" "$2" "${POSTFIX_START_TIMEOUT:-30}" <<'PY'
 import subprocess
 import sys
 import time
 
-container, timeout = sys.argv[1], float(sys.argv[2])
+container, label, timeout = sys.argv[1], sys.argv[2], float(sys.argv[3])
+
+
+def container_logs(timeout=5):
+    logs = subprocess.run(
+        ["docker", "logs", container],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    return logs.stdout
+
+
+def container_state(timeout=2):
+    state = subprocess.run(
+        ["docker", "inspect", "--format",
+         "exitCode={{.State.ExitCode}} status={{.State.Status}} "
+         "running={{.State.Running}} oomKilled={{.State.OOMKilled}} "
+         "restartCount={{.RestartCount}} error={{.State.Error}}",
+         container],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    if state.returncode != 0:
+        return "inspect failed (exit %s): %s" % (
+            state.returncode, state.stdout.strip(),
+        )
+    return state.stdout.strip()
+
+
 deadline = time.monotonic() + timeout
 while time.monotonic() < deadline:
     try:
@@ -203,25 +239,20 @@ while time.monotonic() < deadline:
         check=False,
     )
     if state.returncode == 0 and state.stdout.strip() == "false":
-        logs = subprocess.run(
-            ["docker", "logs", container],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=5,
-            check=False,
+        state_text = container_state()
+        exit_code = "unknown"
+        if state_text.startswith("exitCode="):
+            exit_code = state_text.split(None, 1)[0].split("=", 1)[1]
+        raise SystemExit(
+            "Postfix container exited during startup [%s] (exit code %s):\n"
+            "container state: %s\n%s"
+            % (label, exit_code, state_text, container_logs())
         )
-        raise SystemExit("Postfix container exited during startup:\n" + logs.stdout)
     time.sleep(0.1)
-logs = subprocess.run(
-    ["docker", "logs", container],
-    stdout=subprocess.PIPE,
-    stderr=subprocess.STDOUT,
-    text=True,
-    timeout=5,
-    check=False,
+raise SystemExit(
+    "Postfix did not start within %gs [%s]:\n%s"
+    % (timeout, label, container_logs())
 )
-raise SystemExit("Postfix did not start within %gs:\n%s" % (timeout, logs.stdout))
 PY
 }
 
@@ -519,8 +550,39 @@ umask 022
 queue=/var/spool/postfix
 control=/tmp/stop-delivery-control
 trap '' HUP INT QUIT TERM PIPE
+# /proc/<pid>/stat is "pid (comm) state ppid pgid ...". comm is the process
+# name and may contain spaces and parentheses; it is parenthesized but not
+# quoted, so parse it with the last ')' instead of fixed-width fields.
+parse_proc_stat() {
+    # parse_proc_stat <stat-file>: sets stat_pid, stat_comm, stat_state,
+    # stat_ppid and stat_pgid. Returns non-zero for unreadable/malformed input.
+    IFS= read -r stat_line < "$1" || return 1
+    case $stat_line in
+        *')'*) ;;
+        *) return 1 ;;
+    esac
+    stat_pid=${stat_line%% *}
+    stat_comm=${stat_line#*(}
+    stat_comm=${stat_comm%)*}
+    stat_fields=${stat_line##*)}
+    # Word splitting is intentional: stat_fields is space-separated.
+    # shellcheck disable=SC2086
+    set -- $stat_fields
+    stat_state=${1:-}
+    # shellcheck disable=SC2034  # callers consume this as parser output
+    stat_ppid=${2:-}
+    stat_pgid=${3:-}
+    case $stat_pid:$stat_pgid in
+        *[!0-9:]*|:*|*:) return 1 ;;
+    esac
+    [ -n "$stat_state" ]
+}
 printf '%s\n' "$$" > "$queue/stop-delivery-fixture.pid"
-read -r self_pid self_comm self_state self_ppid self_pgid _ < "/proc/$$/stat"
+if ! parse_proc_stat "/proc/$$/stat"; then
+    printf '%s\n' "cannot parse /proc/$$/stat" >&2
+    exit 1
+fi
+self_pgid=$stat_pgid
 printf '%s\n' "$self_pgid" > "$queue/stop-delivery-fixture.pgid"
 while [ ! -f "$control/fixture-release" ]; do
     sleep 0.05
@@ -529,10 +591,10 @@ while :; do
     group_busy=0
     for stat in /proc/[0-9]*/stat; do
         [ -r "$stat" ] || continue
-        read -r fixture_pid fixture_comm fixture_state fixture_ppid fixture_pgid _ < "$stat" || continue
-        [ "$fixture_pgid" = "$self_pgid" ] || continue
-        [ "$fixture_pid" = "$$" ] && continue
-        case "$fixture_state" in
+        parse_proc_stat "$stat" || continue
+        [ "$stat_pgid" = "$self_pgid" ] || continue
+        [ "$stat_pid" = "$$" ] && continue
+        case "$stat_state" in
             Z|X) continue ;;
         esac
         group_busy=1
@@ -671,7 +733,7 @@ PY_WAIT_STOP_DELIVERY
         --volume "$stop_delivery_dir/queue:/var/spool/postfix" \
         --volume "$stop_delivery_dir/data:/var/lib/postfix" \
         "$image" >/dev/null
-    wait_for_postfix "$container"
+    wait_for_postfix "$container" "stop-during-delivery"
 
     python3 - "$container" "$stop_delivery_dir" "$stop_delivery_smtp_port" \
         "${STOP_DELIVERY_START_TIMEOUT:-30}" "${STOP_DELIVERY_TIMEOUT:-30}" <<'PY_STOP_LIFECYCLE'
@@ -680,6 +742,7 @@ import smtplib
 import subprocess
 import sys
 import time
+import traceback
 
 container, control, smtp_port, start_timeout, stop_timeout = (
     sys.argv[1], pathlib.Path(sys.argv[2]), int(sys.argv[3]),
@@ -726,19 +789,61 @@ def process_rows():
     # container use namespace PIDs. Read /proc in the target namespace so the
     # fixture and master can be compared directly.
     script = '''
+# /proc/<pid>/stat is "pid (comm) state ppid pgid ...". comm is the process
+# name and may contain spaces and parentheses; it is parenthesized but not
+# quoted, so parse it with the last ')' instead of fixed-width fields.
+parse_proc_stat() {
+    # parse_proc_stat <stat-file>: sets stat_pid, stat_comm, stat_state,
+    # stat_ppid and stat_pgid. Returns non-zero for unreadable/malformed input.
+    IFS= read -r stat_line < "$1" || return 1
+    case $stat_line in
+        *')'*) ;;
+        *) return 1 ;;
+    esac
+    stat_pid=${stat_line%% *}
+    stat_comm=${stat_line#*(}
+    stat_comm=${stat_comm%)*}
+    stat_fields=${stat_line##*)}
+    # Word splitting is intentional: stat_fields is space-separated.
+    # shellcheck disable=SC2086
+    set -- $stat_fields
+    stat_state=${1:-}
+    # shellcheck disable=SC2034  # callers consume this as parser output
+    stat_ppid=${2:-}
+    stat_pgid=${3:-}
+    case $stat_pid:$stat_pgid in
+        *[!0-9:]*|:*|*:) return 1 ;;
+    esac
+    [ -n "$stat_state" ]
+}
 for stat in /proc/[0-9]*/stat; do
     [ -r "$stat" ] || continue
-    read -r pid comm state ppid pgid _ < "$stat" || continue
-    case "$state" in Z|X) continue ;; esac
-    printf '%s %s %s\\n' "$pid" "$pgid" "$comm"
+    parse_proc_stat "$stat" || continue
+    case "$stat_state" in Z|X) continue ;; esac
+    printf '%s %s %s\\n' "$stat_pid" "$stat_pgid" "$stat_comm"
 done
 '''
     output = require(["docker", "exec", container, "sh", "-c", script])
     rows = {}
+    malformed = []
     for line in output.splitlines():
-        fields = line.split()
-        if len(fields) >= 3:
-            rows[int(fields[0])] = (int(fields[1]), fields[2])
+        fields = line.split(None, 2)
+        if len(fields) != 3:
+            malformed.append(line)
+            continue
+        pid_text, pgid_text, comm = fields
+        try:
+            pid = int(pid_text)
+            pgid = int(pgid_text)
+        except ValueError:
+            malformed.append(line)
+            continue
+        rows[pid] = (pgid, comm)
+    if malformed:
+        print(
+            "warning: skipped malformed /proc stat rows: %r" % malformed,
+            file=sys.stderr,
+        )
     return rows
 
 
@@ -871,6 +976,7 @@ try:
     )
 except Exception as error:
     print("stop-during-delivery failed: %s" % error, file=sys.stderr)
+    traceback.print_exc()
     for evidence in (
         fixture_pid_path, fixture_pgid_path, fixture_waiting, fixture_done,
         linger_pid_path, linger_done, fixture_release, linger_release,
@@ -1004,7 +1110,7 @@ docker run --detach \
     --volume "$work/queue:/var/spool/postfix" \
     --volume "$work/data:/var/lib/postfix" \
     "$image" >/dev/null
-wait_for_postfix "$container"
+wait_for_postfix "$container" "standard run"
 
 docker exec "$container" postfix check
 echo "postfix check passed (standard run)"
@@ -1088,7 +1194,7 @@ docker run --detach \
     --volume "$work/persist-queue:/var/spool/postfix" \
     --volume "$work/persist-data:/var/lib/postfix" \
     "$image" >/dev/null
-wait_for_postfix "$container"
+wait_for_postfix "$container" "persistence enqueue"
 python3 - "$persist_smtp_port" "$persist_sender" "$persist_subject" "$persist_body" <<'PY'
 import smtplib
 import sys
@@ -1116,7 +1222,7 @@ docker run --detach \
     --volume "$work/persist-queue:/var/spool/postfix" \
     --volume "$work/persist-data:/var/lib/postfix" \
     "$image" >/dev/null
-wait_for_postfix "$container"
+wait_for_postfix "$container" "persistence restart"
 flush_queue "$container"
 wait_for_message "$persist_subject" "$persist_sender" recipient@example.test "$persist_body"
 wait_for_empty_queue "$container"
@@ -1166,7 +1272,7 @@ def client_exited():
     # reap another process's child.
     try:
         with open("/proc/%d/stat" % pid, encoding="ascii") as handle:
-            state = handle.read().split(") ", 1)[1].split()[0]
+            state = handle.read().rsplit(")", 1)[1].split()[0]
         return state in ("Z", "X")
     except (OSError, IndexError):
         return True
@@ -1241,7 +1347,7 @@ docker run --detach \
     --volume "$work/hard-queue:/var/spool/postfix" \
     --volume "$work/hard-data:/var/lib/postfix" \
     "$image" >/dev/null
-wait_for_postfix "$container"
+wait_for_postfix "$container" "hardened run"
 docker exec "$container" postfix check
 
 hard_subject="hardened e2e $run_token"
@@ -1291,7 +1397,7 @@ docker run --detach \
     --volume "$work/hard-queue:/var/spool/postfix" \
     --volume "$work/hard-data:/var/lib/postfix" \
     "$image" >/dev/null
-wait_for_postfix "$container"
+wait_for_postfix "$container" "hardened restart smoke"
 docker exec "$container" postqueue -p | grep -q "Mail queue is empty"
 stop_and_check_exit "$container"
 docker rm "$container" >/dev/null
