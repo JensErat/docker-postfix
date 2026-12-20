@@ -26,7 +26,7 @@ env:
 jobs:
   prepare:
     name: Prepare native arm64 matrix
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       base_image: ${{ steps.base.outputs.base_image }}
@@ -131,7 +131,7 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     steps:
       - name: Check out repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -216,7 +216,7 @@ jobs:
     name: arm64-validation
     if: always()
     needs: [prepare, build]
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     steps:
       - name: Aggregate native arm64 results
         env:
