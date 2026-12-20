@@ -25,6 +25,17 @@ project.
   at a recorded `sha256`), not by a mutable tag.
 - GitHub Actions and the lint/scan containers used in CI are pinned to commit
   SHAs or image digests, and checkouts use `persist-credentials: false`.
+- Publishing validates `CHANGELOG.md` against the parent manifest before
+  building. Scheduled rebuilds disable cache without `apt-get upgrade`,
+  `apt-get dist-upgrade`, or `apt dist-upgrade`.
+- Publishing installs Trivy `v0.76.2` through a commit-pinned setup action and
+  verifies the installed version and linux/amd64 binary checksum. Live scans use
+  Trivy's remote image source against the exact pushed `repository@sha256:...`
+  digest. A missing scanner, execution/schema/target/DB-metadata error, or
+  unknown severity fails scanner validation. CVE findings are report-only;
+  `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, and `UNKNOWN` findings remain visible in
+  per-matrix reports, unfixed findings are not excluded, local Trivy
+  ignore/config files cannot hide findings, and `ignore_unfixed=false`.
 - Renovate never executes repository code. It only bumps the `version` field in
   the manifest; `.github/workflows/renovate-checksum.yml` downloads the new
   tarball over HTTPS, verifies the detached signature against the pinned key and
@@ -44,8 +55,12 @@ project.
 - The Postfix master starts as root because the supported releases require it
   to bind port 25, prepare queue directories, and drop privileges for workers.
   Do not set a non-root container user: startup and delivery will fail.
-- Never use `--privileged`, host mounts, or the Docker socket. The test suite
-  uses only throwaway containers and volumes on the default bridge.
+- Never use `--privileged` or the Docker socket. Limit host bind mounts to
+  deliberate read-only configuration/TLS inputs and dedicated writable
+  queue/data directories; prefer named volumes for queue/data. The test suite
+  uses throwaway containers on the default bridge with controlled temporary
+  bind mounts for generated configuration, queue/data directories, and TLS
+  material.
 - Prefer a read-only root filesystem with `tmpfs /tmp` and writable volumes at
   `/var/spool/postfix` and `/var/lib/postfix`. Mount configuration and TLS
   material read-only.
@@ -87,4 +102,8 @@ manifest and Renovate rules.
 - [Hardening](docs/hardening.md) — tested capability set, read-only rootfs,
   volume ownership, the postdrop caveat, and chroot status.
 - [Tests](tests/README.md) — how the hardened, TLS, and scan checks are run.
+- [Changelog](CHANGELOG.md) — image changes and security-relevant upstream
+  Postfix release information. Live publishes carry the changelog on GitHub
+  Releases with image digest, provenance/SBOM, scan links, and scan evidence
+  assets (`result.txt`, `sbom.json`, `vuln.json`, `scan-metadata.json`).
 - [README](README.md) — deployment examples and release/pinning guidance.

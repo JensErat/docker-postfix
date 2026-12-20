@@ -3,9 +3,10 @@
 This guide describes the runtime configuration actually exercised by
 `tests/e2e.sh` against the standard image. It is a starting point, not a claim
 that every deployment needs identical settings. All checks use throwaway
-containers on the default Docker bridge; no `--privileged`, host mounts, or
-Docker socket access is involved. For the full test contract, see
-[`tests/README.md`](../tests/README.md).
+containers on the default Docker bridge and controlled temporary bind mounts
+for generated configuration, queue/data directories, and TLS material; no
+`--privileged` or Docker socket access is involved. For the full test contract,
+see [`tests/README.md`](../tests/README.md).
 
 ## Tested capability set
 
@@ -42,7 +43,7 @@ docker run --detach --name postfix \
   --cap-add SETGID \
   --cap-add SETUID \
   --publish 127.0.0.1:2525:25 \
-  --volume "$PWD/main.cf:/etc/postfix/main.cf:ro" \
+  --volume "$PWD/config/main.cf:/etc/postfix/main.cf:ro" \
   --volume "$PWD/queue:/var/spool/postfix" \
   --volume "$PWD/data:/var/lib/postfix" \
   jenserat/postfix:3.11.8-bootstrap

@@ -19,6 +19,8 @@ make test            # all of the above, serially
 ```
 
 Use `docker buildx` for publishing work. Use plain `make build` for local iteration.
+`PLATFORM` defaults to `linux/amd64`; override it for native or emulated arm64
+builds and tests. See `docs/platforms.md` for the remaining acceptance gates.
 
 ## Repository map
 
@@ -34,8 +36,13 @@ Use `docker buildx` for publishing work. Use plain `make build` for local iterat
 - `tests/verify-postfix-upgrade.sh` — no-token GPG/checksum fail-closed test
 - `docs/renovate.md` — Renovate configuration, checksum workflow, and live-update gates
 - `scripts/docker-entrypoint.sh` — foreground runtime entrypoint
+- `scripts/scan.sh` / `scripts/scan.py` — SBOM + report-only vulnerability scanner
+- `scripts/release-notes.py` — GitHub Release notes from `CHANGELOG.md` + image digest
 - `config/` — Postfix configuration mounted into the image
 - `tests/` — end-to-end harness and SMTP sink
+- `.github/workflows/publish.yml` — digest-first GHCR publishing, attestations, alias promotion, scheduled no-cache rebuilds, GitHub Releases
+- `.github/workflows/arm64.yml` — manual native arm64 build/E2E validation; no publication
+- `docs/platforms.md` — platform configuration, base-index evidence, and release gates
 - `LICENSE` — upstream dual-license text
 - `NOTICE` — attribution and source-availability notice
 
@@ -64,6 +71,11 @@ Do not change these interfaces without updating tests and documentation:
   (checksum updates run in `.github/workflows/renovate-checksum.yml`), and do
   not rely on automerge before `ci-success` is required on the target branch.
   See `docs/renovate.md` for the live-update safety gates.
+- Publishing scans must use pinned Trivy against the exact pushed digest and
+  verify the report target against that digest. Missing scanners,
+  execution/schema/target/DB-metadata failures, and unknown severities fail;
+  CVE findings are report-only; per-matrix reports must retain the scanned
+  reference, `ignore_unfixed=false`, and vulnerability-DB age.
 - Do not install a distro Postfix package. Build from upstream source.
 - Do not run Postfix as a non-root container user; the upstream master starts privileged and drops privileges for workers.
 - Do not use `--privileged`, host mounts, or the Docker socket.

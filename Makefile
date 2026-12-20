@@ -8,6 +8,8 @@ MIRROR := $(shell $(MANIFEST) source-base-url)
 KEY_FILE := $(shell $(MANIFEST) source-gpg-key)
 FINGERPRINT := $(shell $(MANIFEST) source-gpg-fingerprint)
 IMAGE ?= jenserat/postfix:$(VERSION)-bootstrap
+# Keep the initial target unchanged. Override for native or emulated arm64 runs.
+PLATFORM ?= linux/amd64
 
 # Local matrix settings; CI can override these per run.
 IMAGE_PREFIX ?= jenserat/postfix
@@ -28,17 +30,23 @@ MATRIX_CMD = $(MANIFEST) list-supported | python3 -c 'import json,sys; print("\n
 all: check build
 
 check:
-	python3 -m py_compile scripts/manifest.py scripts/tags.py scripts/check-upstream.py scripts/check-license.py tests/smtp_sink.py tests/e2e-cancellation.py .github/scripts/flavor_targets.py .github/scripts/matrix.py .github/scripts/check-pr-title.py .github/scripts/publish-matrix.py .github/scripts/promote-tags.py .github/scripts/check-publish-workflow.py
+	python3 -m py_compile scripts/manifest.py scripts/tags.py scripts/check-upstream.py scripts/check-license.py scripts/scan.py scripts/check-readme.py scripts/check-changelog.py scripts/release-notes.py tests/smtp_sink.py tests/e2e-cancellation.py .github/scripts/flavor_targets.py .github/scripts/matrix.py .github/scripts/check-pr-title.py .github/scripts/publish-matrix.py .github/scripts/promote-tags.py .github/scripts/check-publish-workflow.py
 	python3 scripts/manifest.py check
 	python3 scripts/manifest.py self-test
 	python3 scripts/check-license.py
 	python3 scripts/check-license.py --self-test
+	python3 scripts/check-readme.py
+	python3 scripts/check-readme.py --self-test
+	python3 scripts/check-changelog.py
+	python3 scripts/check-changelog.py --self-test
+	python3 scripts/release-notes.py --self-test
 	python3 scripts/tags.py --self-test
 	python3 scripts/check-upstream.py --self-test
 	python3 .github/scripts/matrix.py --self-test
 	python3 .github/scripts/publish-matrix.py --self-test
 	python3 .github/scripts/promote-tags.py --self-test
 	python3 .github/scripts/check-publish-workflow.py --self-test
+	python3 scripts/scan.py --self-test
 	@set -eu; for script in \
 		scripts/fetch-postfix.sh \
 		scripts/docker-entrypoint.sh \
@@ -49,9 +57,29 @@ check:
 		tests/verify-postfix-upgrade.sh; do \
 		sh -n "$$script"; \
 	done
+	@set -eu; \
+	platform=linux/arm64; \
+	for target in build build-all; do \
+		case "$$target" in build) expected=1 ;; build-all) expected=2 ;; esac; \
+		count=$$($(MAKE) --no-print-directory -n "$$target" PLATFORM="$$platform" \
+			| grep -c -- "--platform \"$$platform\""); \
+		[ "$$count" -eq "$$expected" ] || { \
+			echo "platform check: $$target emitted $$count platform flags, expected $$expected" >&2; \
+			exit 1; \
+		}; \
+	done; \
+	for target in e2e e2e-tls scan e2e-all; do \
+		$(MAKE) --no-print-directory -n "$$target" PLATFORM="$$platform" \
+			| grep -q -- "DOCKER_DEFAULT_PLATFORM=\"$$platform\"" || { \
+			echo "platform check: $$target does not set DOCKER_DEFAULT_PLATFORM" >&2; \
+			exit 1; \
+		}; \
+	done; \
+	echo "platform plumbing checks passed"
 
 build:
 	DOCKER_BUILDKIT=1 docker build \
+		--platform "$(PLATFORM)" \
 		--build-arg BASE_IMAGE="$(BASE_IMAGE)" \
 		--build-arg POSTFIX_VERSION="$(VERSION)" \
 		--build-arg POSTFIX_SHA256="$(SHA256)" \
@@ -63,16 +91,16 @@ build:
 		.
 
 e2e:
-	tests/e2e.sh "$(IMAGE)"
+	DOCKER_DEFAULT_PLATFORM="$(PLATFORM)" tests/e2e.sh "$(IMAGE)"
 
 e2e-cancellation:
 	tests/e2e-cancellation.py "$(IMAGE)"
 
 e2e-tls:
-	tests/e2e-tls.sh "$(IMAGE)"
+	DOCKER_DEFAULT_PLATFORM="$(PLATFORM)" tests/e2e-tls.sh "$(IMAGE)"
 
 scan:
-	scripts/scan.sh "$(IMAGE)"
+	DOCKER_DEFAULT_PLATFORM="$(PLATFORM)" scripts/scan.sh "$(IMAGE)"
 
 test: check build e2e e2e-cancellation e2e-tls scan
 
@@ -90,6 +118,7 @@ build-all:
 			--run-number $(RUN_NUMBER) --run-attempt $(RUN_ATTEMPT) | $(FIRST_TAG)); \
 		echo "==> $(IMAGE_PREFIX):$$standard_tag (standard / runtime target)"; \
 		DOCKER_BUILDKIT=1 docker build \
+			--platform "$(PLATFORM)" \
 			--build-arg BASE_IMAGE="$(BASE_IMAGE)" \
 			--build-arg POSTFIX_VERSION="$$version" \
 			--build-arg POSTFIX_SHA256="$$sha256" \
@@ -101,6 +130,7 @@ build-all:
 			.; \
 		echo "==> $(IMAGE_PREFIX):$$dev_tag (dev target)"; \
 		DOCKER_BUILDKIT=1 docker build \
+			--platform "$(PLATFORM)" \
 			--build-arg BASE_IMAGE="$(BASE_IMAGE)" \
 			--build-arg POSTFIX_VERSION="$$version" \
 			--build-arg POSTFIX_SHA256="$$sha256" \
@@ -122,8 +152,9 @@ e2e-all: build-all
 		[ -n "$$version" ] || continue; \
 		standard_tag=$$($(TAGS) --version "$$version" --flavor standard --branch "$$branch" \
 			--run-number $(RUN_NUMBER) --run-attempt $(RUN_ATTEMPT) | $(FIRST_TAG)); \
-		sh scripts/e2e-for-version.sh "$$version" "$(IMAGE_PREFIX):$$standard_tag"; \
+		DOCKER_DEFAULT_PLATFORM="$(PLATFORM)" \
+			sh scripts/e2e-for-version.sh "$$version" "$(IMAGE_PREFIX):$$standard_tag"; \
 	done
 
 clean:
-	rm -rf scripts/__pycache__ tests/__pycache__
+	rm -rf scripts/__pycache__ tests/__pycache__ .github/scripts/__pycache__

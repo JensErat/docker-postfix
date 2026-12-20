@@ -6,34 +6,47 @@ the mail queue and Postfix-owned data on volumes.
 
 ## Current status
 
-- Supported branches are 3.8 through 3.11 for `linux/amd64`; `linux/arm64` is a
-  follow-up target.
+- Supported branches are 3.8 through 3.11 for `linux/amd64`. Opt-in
+  `linux/arm64` build/test plumbing and a manual native validation workflow are
+  available, but full arm64 acceptance and multi-architecture publication remain
+  gated; see [Platforms](docs/platforms.md).
 - Pull-request CI, the daily upstream support audit, and the supported-version
   build matrix are active.
 - Renovate is configured at the repository root (`renovate.json`) for the
   organization's central Renovate instance. This repository does not run
   Renovate itself; the instance sets its dry-run or live mode.
-- GHCR publishing is **implemented but not active for this branch**. The
-  `publish` workflow triggers only on `main`, a daily schedule, or manual
-  dispatch. Build jobs push immutable run-scoped tags; a separate job promotes
-  aliases only after the whole matrix passes. Until the branch is merged to
-  `main`, build images locally and pin any registry reference yourself.
+- GHCR publishing is implemented. The `publish` workflow triggers on `main`, a
+  daily schedule, or manual dispatch; live registry writes are gated to `main`.
+  Build jobs push immutable run-scoped tags, and a separate job promotes aliases
+  only after the whole matrix and attestation pass. Do not assume a registry
+  alias exists until the workflow has completed successfully. The GHCR package
+  is publicly visible; no registry credentials are needed to pull published
+  digests. Live publishes also create/update per-image GitHub Releases carrying
+  [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Supported releases
 
+<!-- supported-releases:start -->
 | Branch | Version |
 | --- | --- |
 | 3.11 | 3.11.8 |
 | 3.10 | 3.10.15 |
 | 3.9 | 3.9.16 |
 | 3.8 | 3.8.22 |
+<!-- supported-releases:end -->
 
 [`versions/postfix.json`](versions/postfix.json) is the source of truth. Each
-entry records an exact upstream tarball SHA-256. `scripts/fetch-postfix.sh`
+entry records an exact upstream tarball SHA-256. The direct tarball URL is
+`<source.baseUrl>/official/postfix-<version>.tar.gz`. `scripts/fetch-postfix.sh`
 downloads over HTTPS, checks the checksum, and verifies the detached GPG
 signature against the pinned key in `keys/wietse.gpg` and the pinned
 fingerprint in the manifest; verification is fail-closed. Out-of-support
 branches (3.7 and older) are not built or published by this project.
+
+`make check` verifies that this table matches the manifest. Image-level release
+notes and upstream Postfix security information are in
+[`CHANGELOG.md`](CHANGELOG.md); a Postfix version bump cannot pass `make check`
+without its corresponding changelog entry.
 
 ## Image flavors and tags
 
@@ -88,7 +101,7 @@ docker run --rm --name postfix \
 ```
 
 Swap the image name for whatever you built with `make build IMAGE=...`, or for
-a digest-pinned reference once publishing is available. Send mail through
+a digest-pinned published reference. Send mail through
 `127.0.0.1:2525`; the defaults accept relay submissions only from loopback
 clients.
 
@@ -117,7 +130,7 @@ services:
     volumes:
       - postfix-queue:/var/spool/postfix
       - postfix-data:/var/lib/postfix
-      - ./main.cf:/etc/postfix/main.cf:ro
+      - ./config/main.cf:/etc/postfix/main.cf:ro
       # Optional: certificate material for the main.cf TLS settings.
       # - ./tls:/etc/postfix/tls:ro
     healthcheck:
@@ -196,32 +209,56 @@ reload it with `docker exec postfix postfix reload`.
 
 ## Local build and test
 
-Requirements: Docker with BuildKit, `make`, Python 3, and `sh`. The no-token
-updater test also needs GnuPG (`gpg` and `gpgconf`). Scanner tools (`syft`,
-`trivy`, `grype`) are optional; scanning skips cleanly when absent.
+From a fresh clone:
 
 ```sh
-make check       # manifest, tag, shell, and Python validation
+git clone https://github.com/JensErat/docker-postfix.git
+cd docker-postfix
+make test        # check + build + SMTP/cancellation/TLS E2E + scan
+```
+
+Requirements: Docker with BuildKit, `make`, Python 3, and `sh`. The no-token
+updater test also needs GnuPG (`gpg` and `gpgconf`). `make scan` and
+`make test` also require Trivy on `PATH`; a missing scanner fails closed, while
+CVE findings are report-only. The publishing and PR-CI workflows install Trivy
+`v0.76.2` from a commit-pinned setup action and verify its linux/amd64 binary
+checksum. Set `TRIVY_VERSION` and `TRIVY_SHA256` to the workflow values to
+enforce the same scanner locally.
+
+```sh
+make check       # manifest, changelog, README table, license, tag, shell, and Python validation
 make build       # standard image for the newest supported release
 make e2e             # SMTP end-to-end test of $(IMAGE)
 make e2e-cancellation # INT/TERM cleanup proof against $(IMAGE)
 make e2e-tls         # STARTTLS and mandatory-encryption tests
-make scan            # SBOM and vulnerability scan (CRITICAL findings fail)
+make scan            # SBOM and vulnerability scan (CVE findings report-only)
 make test            # check + build + e2e + cancellation + e2e-tls + scan
 
 make build-all   # every supported release in standard and dev flavors
 make e2e-all     # E2E test of each standard matrix image
 
+# Opt in to another platform; linux/amd64 remains the default.
+make build PLATFORM=linux/arm64 IMAGE=postfix:arm64
+make test  PLATFORM=linux/arm64 IMAGE=postfix:arm64
+
 sh tests/verify-postfix-upgrade.sh  # no-token GPG/checksum fail-closed tests
 ```
 
+`PLATFORM` defaults to `linux/amd64` and is applied to image builds and the
+Docker commands used by E2E, TLS, scan, and matrix-test targets. Cross-platform
+runs on an amd64 host require a working arm64 emulator; native arm64 is preferred
+for acceptance. See [Platforms](docs/platforms.md) for base-image evidence, the
+manual CI workflow, and the remaining publication gates.
+
 `RUN_NUMBER` and `RUN_ATTEMPT` (both default to `1`) feed the tag generator for
-matrix builds; `IMAGE`, `IMAGE_PREFIX`, and `BASE_IMAGE` are overridable in the
-[`Makefile`](Makefile). The E2E scripts accept an image reference directly, for
-example `tests/e2e.sh jenserat/postfix:3.11.8-bootstrap`; optional ports and
+matrix builds; `IMAGE`, `IMAGE_PREFIX`, `BASE_IMAGE`, and `PLATFORM` are
+overridable in the [`Makefile`](Makefile). The E2E scripts accept an image
+reference directly, for example
+`tests/e2e.sh jenserat/postfix:3.11.8-bootstrap`; optional ports and
 dev-image inputs are listed in [`tests/README.md`](tests/README.md). Tests use
-throwaway containers and volumes, never `--privileged`, host mounts, or the
-Docker socket.
+throwaway containers and controlled temporary bind mounts for generated
+configuration, queue/data directories, and TLS material. They never use
+`--privileged` or the Docker socket.
 
 The older branches need a build-time `uname -r` shim because their `makedefs`
 recognizes Linux 6.x only. It exists solely in the build stage; the verified
@@ -234,7 +271,15 @@ source is unchanged and no shim ships in either runtime image.
   standard and dev build matrices. The reusable build job maps `standard` to the
   `runtime` Docker target and `dev` to the `dev` target. It uses no secrets, so
   fork PRs run the full suite. A single `ci-success` job aggregates all five
-  required job results.
+  required job results. The golden-path `make test` includes report-only
+  vulnerability scanning. CVE findings do not block `ci-success`; scanner-quality
+  failures still fail. The job uploads `pr-scan-a<attempt>` evidence for 7 days
+  and writes the report to the job summary.
+- **Native arm64 validation** is manual-only in
+  `.github/workflows/arm64.yml`. It builds both flavors for every supported
+  release on `ubuntu-24.04-arm`, runs E2E and TLS tests, and collects advisory
+  scan output. It has no registry-write permissions and never publishes or
+  promotes aliases.
 - **Upstream audit** runs daily, read-only, and alerts when a supported branch
   disappears from upstream's stable/supported sections. It never edits the
   manifest.
@@ -251,10 +296,27 @@ source is unchanged and no shim ships in either runtime image.
   details and local validation.
 - **Publishing to GHCR** is implemented in `.github/workflows/publish.yml` but
   triggers only on `main`, a daily schedule, or manual dispatch. Each build job
-  pushes one immutable run-scoped tag; `promote-tags.py` moves aliases only after
-  every matrix job and the attestation job succeed. A dry-run dispatch builds and
-  validates everything without registry writes. Do not assume a registry alias
+  pushes one immutable run-scoped tag. Pinned Trivy then scans that exact
+  `repository@sha256:...` reference from the registry; live scans never fall back
+  to a local image. Missing scanners, scanner errors, malformed reports, report
+  target/digest mismatches, missing database metadata, and unknown severities
+  fail the matrix job. CVE findings (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, and
+  `UNKNOWN`) are report-only; unfixed findings are not excluded. `promote-tags.py`
+  moves aliases only after every matrix scan/test job and the attestation job
+  succeed. A dry-run dispatch scans the exact local build
+  without GHCR credentials or registry writes. Do not assume a registry alias
   exists until the workflow has run successfully on `main`.
+  `publish.yml` validates `CHANGELOG.md` against the parent manifest before
+  building. Scheduled rebuilds use `no-cache` to refresh Debian packages without
+  `apt-get upgrade`, `apt-get dist-upgrade`, or `apt dist-upgrade`; ordinary
+  pushes keep cache. After successful promotion, the `release` job creates or
+  updates GitHub Releases per published standard/dev image, carrying the full
+  changelog, immutable tag, image digest, provenance/SBOM and scan links, and
+  attaching `CHANGELOG.md`, `result.txt`, `sbom.json`, `vuln.json`, and
+  `scan-metadata.json`. Only the `release` job receives `contents: write`.
+  Only the newest standard image is marked as the repository's latest GitHub
+  Release; dev and older releases opt out explicitly, so a dev image is never
+  shown as latest.
 
 ## Digest pinning and rollback
 
@@ -262,13 +324,32 @@ Immutable build tags identify a specific CI run; mutable aliases move. For
 production, pin by digest (`repository@sha256:...`) rather than by alias. Once a
 registry image is available, read its digest from the registry (for example
 with `docker buildx imagetools inspect <reference>`), record it alongside the
-Postfix version, and deploy that exact reference. Treat the SBOM and scan
-artifacts from `scripts/scan.sh` as part of the release record.
+Postfix version, and deploy that exact reference. Each publish matrix entry
+uploads `scan-<matrix-key>-a<attempt>` containing `sbom.json`, `vuln.json`,
+`result.txt`, scanner logs, and `scan-metadata.json`. The metadata records the
+exact image reference, verified report target, scanner version, vulnerability
+DB update/download timestamps and age, severity policy, counts, and gate status;
+artifacts are retained for 90 days. Treat these artifacts as part of the release
+record and archive them with the digest if longer retention is required.
 
 To roll back, redeploy a previously recorded digest or immutable build tag. Do
 not invent a checksum: [`versions/postfix.json`](versions/postfix.json) records
 the verified SHA-256 for every supported release. `make build-all` rebuilds any
 supported version with its own recorded checksum.
+
+Maintainers can also request an explicit registry rollback by dispatching
+`publish.yml` with `rollback: true`, `rollback_digest` (a `sha256:...` target
+already present in the registry), `rollback_aliases` (a comma-separated list of
+mutable aliases), and `rollback_approval` set to the literal `ROLLBACK`. Rollback
+is accepted only from a non-dry-run `workflow_dispatch` on `refs/heads/main` at
+the current main head; off-main, dry-run, and partial-input dispatches are
+refused rather than silently turning into a build. It moves only the named
+aliases back to the target digest — the one backward path allowed, since normal
+promotion refuses backward movement — and uploads a `rollback-record-a<attempt>`
+audit artifact. A forward-moving target, unreadable or unversioned registry
+state, or missing approval fails closed; use normal promotion for newer targets.
+Publishing owns alias promotion: build, scan, and attestation jobs never move
+aliases; only the guarded promote and rollback jobs do.
 
 ## Security
 
@@ -277,17 +358,23 @@ the container user. Use a read-only root filesystem, writable queue/data
 volumes, the minimal tested capability set, and no-new-privileges only with the
 caveat below. Relay is limited to loopback clients by default. See
 [SECURITY.md](SECURITY.md) for reporting and [Hardening](docs/hardening.md) for
-the tested runtime configuration. Do not use `--privileged`, host mounts, or the
-Docker socket.
+the tested runtime configuration. Do not use `--privileged` or the Docker
+socket. Limit host bind mounts to deliberate read-only configuration/TLS inputs
+and dedicated writable queue/data directories; named volumes are preferable for
+the latter.
 
 ## License
 
 Postfix is distributed under the Eclipse Public License 2.0 **or** the IBM
 Public License 1.0, at the recipient's choice. The combined upstream license
 text is in [`LICENSE`](LICENSE) and is copied into the image at
-`/usr/share/doc/postfix/LICENSE`; image metadata declares
-`org.opencontainers.image.licenses="EPL-2.0 OR IPL-1.0"`. Original
-contributions to this repository are offered under the same dual license.
-Source-availability information is in [`NOTICE`](NOTICE). Run
-`python3 scripts/check-license.py` to verify those markers; it exits non-zero
-on any missing marker and is not yet wired into `make check`.
+`/usr/share/doc/postfix/LICENSE`. [`NOTICE`](NOTICE) and the source manifest are
+also copied into the runtime image at `/usr/share/doc/postfix/NOTICE` and
+`/usr/share/doc/postfix/source-manifest.json`; image metadata declares
+`org.opencontainers.image.licenses="EPL-2.0 OR IPL-1.0"`. Original contributions
+to this repository are offered under the same dual license. Source tarball URLs
+and SHA-256 values are recorded in [`versions/postfix.json`](versions/postfix.json).
+
+`make check` runs `python3 scripts/check-license.py` and its self-test. The
+check fails on missing license/notice markers, a missing manifest source URL, or
+a missing/incorrect OCI license label in either runtime stage.

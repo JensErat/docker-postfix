@@ -11,6 +11,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # Keep the scanner used by make test identical to the publishing gate.
+  TRIVY_VERSION: v0.76.2
+  TRIVY_SHA256: 6a972c69606c7b3ea4c6bdcc6fc9332ea9ad38381624310c1e85cc77345909f3
+
 concurrency:
   group: ci-${{ github.event.pull_request.number }}
   cancel-in-progress: true
@@ -21,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
       - name: Check title
@@ -34,11 +39,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
       - name: Set up Python
-        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: '3.12'
       - name: make check
@@ -74,15 +79,52 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
       - name: Set up Python
-        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: '3.12'
+      - name: Install pinned Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          cache: false
       - name: make test
+        id: test
+        env:
+          SCAN_OUTPUT_DIR: ${{ runner.temp }}/scan
+          TRIVY_CACHE_DIR: ${{ runner.temp }}/trivy-cache
         run: make test
+      # CVE findings are report-only. Preserve evidence even when scanner
+      # validation or another make test check fails.
+      - name: Upload PR scan evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: pr-scan-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/scan/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Summarize vulnerability scan
+        if: ${{ always() && steps.test.outcome != 'skipped' }}
+        env:
+          SCAN_RESULT: ${{ runner.temp }}/scan/result.txt
+        run: |
+          if [ ! -f "$SCAN_RESULT" ]; then
+            echo 'No scan result was produced; see the failed step above.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo '### Vulnerability scan (report-only)'
+            echo
+            echo 'CVE findings do not block ci-success; scanner/tool/schema errors still fail the scan.'
+            echo
+            echo '```text'
+            cat "$SCAN_RESULT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   matrix:
     name: Supported-version matrix
