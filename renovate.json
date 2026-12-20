@@ -16,8 +16,9 @@
   "semanticCommitType": "chore",
   "semanticCommitScope": "deps",
   "separateMinorPatch": true,
-  "prConcurrentLimit": 5,
-  "labels": ["dependencies"],
+  "prHourlyLimit": 0,
+  "prConcurrentLimit": 0,
+  "addLabels": ["renovate"],
   "automergeType": "pr",
   "automergeStrategy": "squash",
   "platformAutomerge": true,
@@ -61,7 +62,7 @@
       "matchManagers": ["custom.regex"],
       "allowedVersions": "/^$/",
       "automerge": false,
-      "labels": ["manual-review", "support-policy"]
+      "addLabels": ["manual-review", "support-policy"]
     },
     {
       "description": "Postfix 3.11 stays on 3.11.x",
@@ -94,20 +95,24 @@
     {
       "description": "Low-risk updates may automerge only after ci-success",
       "matchUpdateTypes": ["patch", "pin", "pinDigest", "digest"],
-      "automerge": true,
-      "labels": ["automerge"]
+      "automerge": true
     },
     {
       "description": "Major/minor updates always need manual review",
       "matchUpdateTypes": ["major", "minor"],
       "automerge": false,
-      "labels": ["manual-review"]
+      "addLabels": ["manual-review"]
     },
     {
       "description": "CI and Renovate configuration changes always need manual review",
       "matchFileNames": [".github/workflows/**", "renovate.json"],
       "automerge": false,
-      "labels": ["manual-review", "ci-config"]
+      "addLabels": ["manual-review", "ci-config"]
+    },
+    {
+      "description": "Label every PR Renovate will merge itself. Must stay last so matchJsonata sees the accumulated automerge config.",
+      "matchJsonata": ["automerge = true"],
+      "addLabels": ["automerge"]
     }
   ]
 }
