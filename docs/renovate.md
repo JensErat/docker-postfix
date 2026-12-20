@@ -15,8 +15,9 @@ fail-closed (`allowedVersions: "/^$/"`), so adding a Postfix branch is a
 support-policy change that needs a human edit.
 
 Automerge relies on branch protection requiring the stable `ci-success` check.
-Low-risk updates may automerge only after it passes; major/minor updates and CI
-or Renovate configuration changes always need manual review.
+Low-risk updates and GitHub Actions minor, patch, and digest updates may
+automerge only after it passes; major updates, non-action minor updates, and
+Renovate configuration changes always need manual review.
 
 ## Checksum updates without bot-executed scripts
 
