@@ -174,12 +174,48 @@ start_sink() {
 }
 
 wait_for_postfix() {
-    python3 - "$1" "${POSTFIX_START_TIMEOUT:-30}" <<'PY'
+    # wait_for_postfix <container-name> <phase-label>
+    # The label identifies which e2e phase a startup failure belongs to.
+    python3 - "$1" "$2" "${POSTFIX_START_TIMEOUT:-30}" <<'PY'
 import subprocess
 import sys
 import time
 
-container, timeout = sys.argv[1], float(sys.argv[2])
+container, label, timeout = sys.argv[1], sys.argv[2], float(sys.argv[3])
+
+
+def container_logs(timeout=5):
+    logs = subprocess.run(
+        ["docker", "logs", container],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    return logs.stdout
+
+
+def container_state(timeout=2):
+    state = subprocess.run(
+        ["docker", "inspect", "--format",
+         "exitCode={{.State.ExitCode}} status={{.State.Status}} "
+         "running={{.State.Running}} oomKilled={{.State.OOMKilled}} "
+         "restartCount={{.RestartCount}} error={{.State.Error}}",
+         container],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    if state.returncode != 0:
+        return "inspect failed (exit %s): %s" % (
+            state.returncode, state.stdout.strip(),
+        )
+    return state.stdout.strip()
+
+
 deadline = time.monotonic() + timeout
 while time.monotonic() < deadline:
     try:
@@ -203,25 +239,20 @@ while time.monotonic() < deadline:
         check=False,
     )
     if state.returncode == 0 and state.stdout.strip() == "false":
-        logs = subprocess.run(
-            ["docker", "logs", container],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=5,
-            check=False,
+        state_text = container_state()
+        exit_code = "unknown"
+        if state_text.startswith("exitCode="):
+            exit_code = state_text.split(None, 1)[0].split("=", 1)[1]
+        raise SystemExit(
+            "Postfix container exited during startup [%s] (exit code %s):\n"
+            "container state: %s\n%s"
+            % (label, exit_code, state_text, container_logs())
         )
-        raise SystemExit("Postfix container exited during startup:\n" + logs.stdout)
     time.sleep(0.1)
-logs = subprocess.run(
-    ["docker", "logs", container],
-    stdout=subprocess.PIPE,
-    stderr=subprocess.STDOUT,
-    text=True,
-    timeout=5,
-    check=False,
+raise SystemExit(
+    "Postfix did not start within %gs [%s]:\n%s"
+    % (timeout, label, container_logs())
 )
-raise SystemExit("Postfix did not start within %gs:\n%s" % (timeout, logs.stdout))
 PY
 }
 
@@ -702,7 +733,7 @@ PY_WAIT_STOP_DELIVERY
         --volume "$stop_delivery_dir/queue:/var/spool/postfix" \
         --volume "$stop_delivery_dir/data:/var/lib/postfix" \
         "$image" >/dev/null
-    wait_for_postfix "$container"
+    wait_for_postfix "$container" "stop-during-delivery"
 
     python3 - "$container" "$stop_delivery_dir" "$stop_delivery_smtp_port" \
         "${STOP_DELIVERY_START_TIMEOUT:-30}" "${STOP_DELIVERY_TIMEOUT:-30}" <<'PY_STOP_LIFECYCLE'
@@ -711,6 +742,7 @@ import smtplib
 import subprocess
 import sys
 import time
+import traceback
 
 container, control, smtp_port, start_timeout, stop_timeout = (
     sys.argv[1], pathlib.Path(sys.argv[2]), int(sys.argv[3]),
@@ -944,6 +976,7 @@ try:
     )
 except Exception as error:
     print("stop-during-delivery failed: %s" % error, file=sys.stderr)
+    traceback.print_exc()
     for evidence in (
         fixture_pid_path, fixture_pgid_path, fixture_waiting, fixture_done,
         linger_pid_path, linger_done, fixture_release, linger_release,
@@ -1077,7 +1110,7 @@ docker run --detach \
     --volume "$work/queue:/var/spool/postfix" \
     --volume "$work/data:/var/lib/postfix" \
     "$image" >/dev/null
-wait_for_postfix "$container"
+wait_for_postfix "$container" "standard run"
 
 docker exec "$container" postfix check
 echo "postfix check passed (standard run)"
@@ -1161,7 +1194,7 @@ docker run --detach \
     --volume "$work/persist-queue:/var/spool/postfix" \
     --volume "$work/persist-data:/var/lib/postfix" \
     "$image" >/dev/null
-wait_for_postfix "$container"
+wait_for_postfix "$container" "persistence enqueue"
 python3 - "$persist_smtp_port" "$persist_sender" "$persist_subject" "$persist_body" <<'PY'
 import smtplib
 import sys
@@ -1189,7 +1222,7 @@ docker run --detach \
     --volume "$work/persist-queue:/var/spool/postfix" \
     --volume "$work/persist-data:/var/lib/postfix" \
     "$image" >/dev/null
-wait_for_postfix "$container"
+wait_for_postfix "$container" "persistence restart"
 flush_queue "$container"
 wait_for_message "$persist_subject" "$persist_sender" recipient@example.test "$persist_body"
 wait_for_empty_queue "$container"
@@ -1314,7 +1347,7 @@ docker run --detach \
     --volume "$work/hard-queue:/var/spool/postfix" \
     --volume "$work/hard-data:/var/lib/postfix" \
     "$image" >/dev/null
-wait_for_postfix "$container"
+wait_for_postfix "$container" "hardened run"
 docker exec "$container" postfix check
 
 hard_subject="hardened e2e $run_token"
@@ -1364,7 +1397,7 @@ docker run --detach \
     --volume "$work/hard-queue:/var/spool/postfix" \
     --volume "$work/hard-data:/var/lib/postfix" \
     "$image" >/dev/null
-wait_for_postfix "$container"
+wait_for_postfix "$container" "hardened restart smoke"
 docker exec "$container" postqueue -p | grep -q "Mail queue is empty"
 stop_and_check_exit "$container"
 docker rm "$container" >/dev/null
