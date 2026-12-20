@@ -30,8 +30,9 @@ Use `docker buildx` for publishing work. Use plain `make build` for local iterat
 - `scripts/fetch-postfix.sh` — HTTPS-only signed source downloader
 - `.github/scripts/flavor_targets.py` — shared CI/publishing flavor-target map
 - `.github/workflows/renovate-checksum.yml` — CI-owned Postfix checksum verification
+- `renovate.json` — root Renovate configuration for the central instance
 - `tests/verify-postfix-upgrade.sh` — no-token GPG/checksum fail-closed test
-- `docs/renovate.md` — Renovate permissions, checksum workflow, and external setup
+- `docs/renovate.md` — Renovate configuration, checksum workflow, and live-update gates
 - `scripts/docker-entrypoint.sh` — foreground runtime entrypoint
 - `config/` — Postfix configuration mounted into the image
 - `tests/` — end-to-end harness and SMTP sink
@@ -58,10 +59,11 @@ Do not change these interfaces without updating tests and documentation:
 - Keep GPG and SHA-256 verification fail-closed. Source downloads and redirects
   must remain HTTPS-only; bind signature checks to the signer's `VALIDSIG`
   fingerprint, not merely to a key present in the keyring.
-- Keep Renovate dry-run until live-update safety gates pass. Never add
-  post-upgrade commands to the Renovate config: checksum updates run in
-  `.github/workflows/renovate-checksum.yml`. Request explicit least-privilege
-  App token permissions; see `docs/renovate.md` for external setup.
+- Renovate runs from the organization's central instance: keep its
+  configuration in the root `renovate.json`, never add post-upgrade commands
+  (checksum updates run in `.github/workflows/renovate-checksum.yml`), and do
+  not rely on automerge before `ci-success` is required on the target branch.
+  See `docs/renovate.md` for the live-update safety gates.
 - Do not install a distro Postfix package. Build from upstream source.
 - Do not run Postfix as a non-root container user; the upstream master starts privileged and drops privileges for workers.
 - Do not use `--privileged`, host mounts, or the Docker socket.

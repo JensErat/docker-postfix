@@ -32,8 +32,9 @@ project.
   Renovate pull request branch. A failed verification leaves the manifest
   unchanged. `tests/verify-postfix-upgrade.sh` exercises the success,
   idempotency, and fail-closed paths without a token or network access.
-  Renovate itself is currently dry-run only, so no automated update is applied
-  today. Its App token permissions and required external setup are documented in
+  Renovate runs from the organization's central instance, so its dry-run or
+  live mode is configured outside this repository. Its App token permissions and
+  required external setup are documented in
   [Renovate operations](docs/renovate.md).
 - The Linux 6.x `uname` shim used for older branches exists only in the build
   stage; neither runtime image contains it or the source tree.

@@ -10,8 +10,9 @@ the mail queue and Postfix-owned data on volumes.
   follow-up target.
 - Pull-request CI, the daily upstream support audit, and the supported-version
   build matrix are active.
-- Renovate is configured but runs **dry-run only**. It validates the config and
-  reports what it would change; it never opens, updates, labels, or merges PRs.
+- Renovate is configured at the repository root (`renovate.json`) for the
+  organization's central Renovate instance. This repository does not run
+  Renovate itself; the instance sets its dry-run or live mode.
 - GHCR publishing is **implemented but not active for this branch**. The
   `publish` workflow triggers only on `main`, a daily schedule, or manual
   dispatch. Build jobs push immutable run-scoped tags; a separate job promotes
@@ -238,17 +239,16 @@ source is unchanged and no shim ships in either runtime image.
   disappears from upstream's stable/supported sections. It never edits the
   manifest.
 - **Renovate** is configured for patch/digest updates, pinned base images and
-  GitHub Actions, and Postfix version bumps. A custom manager changes only the
-  `version` field, and the shared bot instance runs no repository scripts: no
-  post-upgrade command is configured. `.github/workflows/renovate-checksum.yml`
-  verifies the new tarball's GPG signature and pinned signer, then pushes the
-  SHA-256 to the Renovate branch. Adding a new branch is blocked by an explicit
-  fail-closed rule. The scheduled workflow always passes `--dry-run=full`: no PRs
-  are created or automerged today. Its App token requests only read access to
-  Contents, Issues, Pull requests, and Checks. See
-  [Renovate operations](docs/renovate.md) for required external App permissions
-  and local validation. Enabling live Renovate and its dormant automerge rules
-  is a separate decision requiring branch protection with `ci-success` required.
+  GitHub Actions, and Postfix version bumps. Configuration lives in the root
+  `renovate.json` and is run by the organization's central Renovate instance,
+  not by a workflow in this repository. A custom manager changes only the
+  `version` field, and the instance runs no repository scripts: no post-upgrade
+  command is configured. `.github/workflows/renovate-checksum.yml` verifies the
+  new tarball's GPG signature and pinned signer, then pushes the SHA-256 to the
+  Renovate branch. Adding a new branch is blocked by an explicit fail-closed
+  rule, and automerge rules stay dormant until branch protection requires
+  `ci-success`. See [Renovate operations](docs/renovate.md) for configuration
+  details and local validation.
 - **Publishing to GHCR** is implemented in `.github/workflows/publish.yml` but
   triggers only on `main`, a daily schedule, or manual dispatch. Each build job
   pushes one immutable run-scoped tag; `promote-tags.py` moves aliases only after
