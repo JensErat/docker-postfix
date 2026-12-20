@@ -86,4 +86,7 @@ Do not change these interfaces without updating tests and documentation:
 
 ## Parallel work
 
+Always start new feature work from the latest `origin/main` (`git fetch origin`
+first, then branch from `origin/main`), never from a stale local `main`.
+
 Milestone 1 is bootstrap-only and owned by the lead. Later milestones may use separate worktrees with disjoint write scopes. Every delegated task must return changed files, tests run, commits created, and unresolved risks.

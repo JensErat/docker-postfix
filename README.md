@@ -317,6 +317,11 @@ source is unchanged and no shim ships in either runtime image.
   Only the newest standard image is marked as the repository's latest GitHub
   Release; dev and older releases opt out explicitly, so a dev image is never
   shown as latest.
+- **Failure tracking** records every failed run of the CI, publish,
+  upstream-audit, Renovate checksum, and native arm64 validation workflows in a
+  single `ci-failure` issue: the first failure opens it, later ones append a
+  comment with the run link and the failed jobs. Reruns are deduplicated by run
+  ID and attempt, and the issue is closed by hand after triage.
 
 ## Digest pinning and rollback
 
