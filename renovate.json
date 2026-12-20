@@ -105,9 +105,15 @@
     },
     {
       "description": "CI and Renovate configuration changes always need manual review",
-      "matchFileNames": [".github/workflows/**", "renovate.json"],
+      "matchFileNames": ["renovate.json"],
       "automerge": false,
       "addLabels": ["manual-review", "ci-config"]
+    },
+    {
+      "description": "Automerge minor, patch, and digest updates for GitHub Actions and CI components",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["minor", "patch", "digest"],
+      "automerge": true
     },
     {
       "description": "Label every PR Renovate will merge itself. Must stay last so matchJsonata sees the accumulated automerge config.",
