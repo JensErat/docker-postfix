@@ -26,7 +26,7 @@ def version_key(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in version.split("."))
 
 
-def build_matrix(run_number: int, run_attempt: int, repository: str) -> dict:
+def build_matrix(git_sha: str, repository: str) -> dict:
     data = manifest_module.load()
     releases = manifest_module.supported(data)
     if not releases:
@@ -43,17 +43,17 @@ def build_matrix(run_number: int, run_attempt: int, repository: str) -> dict:
                 "target": target,
                 "latest": flavor == "standard" and release["version"] == newest_version,
                 "key": f"{flavor}-{release['version']}",
-                "run_number": run_number,
-                "run_attempt": run_attempt,
-                "repository": repository,
+                "git_sha": git_sha,
+                # The dev flavor is a separate product image, not another
+                # release of the standard image.
+                "repository": repository if flavor == "standard" else f"{repository}-dev",
             }
             # Fail early if tags.py rejects any combination we are about to build.
             tags_module.tags(
                 entry["version"],
                 entry["flavor"],
                 entry["branch"],
-                entry["run_number"],
-                entry["run_attempt"],
+                entry["git_sha"],
                 entry["latest"],
             )
             include.append(entry)
@@ -65,7 +65,9 @@ def self_test() -> None:
     if TARGETS != expected_targets:
         raise ValueError(f"unexpected flavor targets: {TARGETS!r}")
 
-    matrix = build_matrix(42, 1, "ghcr.io/jenserat/docker-postfix")
+    git_sha = "a" * 40
+    base = "ghcr.io/jenserat/docker-postfix"
+    matrix = build_matrix(git_sha, base)
     keys = [entry["key"] for entry in matrix["include"]]
     assert len(keys) == len(set(keys))
     assert len(keys) == 2 * len(manifest_module.supported(manifest_module.load()))
@@ -80,14 +82,15 @@ def self_test() -> None:
     )
     for entry in matrix["include"]:
         assert entry["target"] == TARGETS[entry["flavor"]]
-        assert entry["run_number"] == 42 and entry["run_attempt"] == 1
+        assert entry["git_sha"] == git_sha
+        expected_repository = base if entry["flavor"] == "standard" else f"{base}-dev"
+        assert entry["repository"] == expected_repository, entry["repository"]
     print("publish-matrix self-test passed")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run-number", type=int)
-    parser.add_argument("--run-attempt", type=int)
+    parser.add_argument("--git-sha")
     parser.add_argument("--repository", default="ghcr.io/jenserat/docker-postfix")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
@@ -96,10 +99,10 @@ def main() -> int:
         self_test()
         return 0
 
-    if args.run_number is None or args.run_attempt is None:
-        parser.error("--run-number and --run-attempt are required unless --self-test is used")
+    if args.git_sha is None:
+        parser.error("--git-sha is required unless --self-test is used")
 
-    matrix = build_matrix(args.run_number, args.run_attempt, args.repository)
+    matrix = build_matrix(args.git_sha, args.repository)
     print(json.dumps(matrix, separators=(",", ":")))
     return 0
 

@@ -10,7 +10,7 @@ name: Publish images
 #      digest, and run every test against `repository@digest`. Source build args
 #      (mirror, key file and fingerprint) come from versions/postfix.json via
 #      scripts/manifest.py in `prepare`; no Dockerfile default is trusted.
-#   2. Build jobs push immutable, run-scoped tags and emit one digest artifact
+#   2. Build jobs push immutable composite tags and emit one digest artifact
 #      each. The current run attempt is resolved at push/emit time and carried
 #      in artifact names, so a partial re-run cannot silently reuse a stale
 #      attempt's "immutable" tag. FULL RERUNS ARE REQUIRED: re-running only the
@@ -69,6 +69,11 @@ on:
         description: Type ROLLBACK to approve intentional backward alias movement
         type: string
         required: false
+      rollback_repository:
+        description: Image repository to roll back (jenserat/docker-postfix or jenserat/docker-postfix-dev)
+        type: string
+        required: false
+        default: jenserat/docker-postfix
 
 permissions:
   contents: read
@@ -95,6 +100,8 @@ jobs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       dry_run: ${{ steps.mode.outputs.dry_run }}
       operation: ${{ steps.mode.outputs.operation }}
+      release: ${{ steps.release_gate.outputs.release }}
+      release_reason: ${{ steps.release_gate.outputs.release_reason }}
       source_mirror: ${{ steps.source.outputs.mirror }}
       source_key_file: ${{ steps.source.outputs.key_file }}
       source_fingerprint: ${{ steps.source.outputs.fingerprint }}
@@ -146,6 +153,41 @@ jobs:
               echo "dry_run=false" >> "$GITHUB_OUTPUT"
             fi
           fi
+      - name: Decide whether this run creates GitHub Releases
+        id: release_gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_COMMIT: ${{ github.event.before }}
+        run: |
+          set -eu
+          release=false
+          reason=none
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            release=true
+            reason="manual"
+          else
+            base=$BASE_COMMIT
+            case "$base" in
+              ''|0000000000000000000000000000000000000000) base="HEAD^" ;;
+            esac
+            if ! git rev-parse --verify --quiet "$base^{commit}" >/dev/null; then
+              # First push or unknown history: a release is the safe choice.
+              release=true
+              reason="unknown-base"
+            elif ! git diff --quiet "$base" HEAD -- versions/postfix.json; then
+              release=true
+              reason="postfix"
+            elif [ "$(git show "$base":Dockerfile | sed -n 's/^ARG BASE_IMAGE=.*@//p')" != \
+                   "$(sed -n 's/^ARG BASE_IMAGE=.*@//p' Dockerfile)" ]; then
+              release=true
+              reason="base-image"
+            elif ! git diff --quiet "$base" HEAD -- versions/image.json; then
+              release=true
+              reason="compatibility"
+            fi
+          fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "release_reason=$reason" >> "$GITHUB_OUTPUT"
       - name: Validate manifest, tags and promotion logic
         run: |
           python3 scripts/manifest.py check
@@ -172,12 +214,10 @@ jobs:
       - name: Generate matrix
         id: matrix
         env:
-          RUN_NUMBER: ${{ github.run_number }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
+          GIT_SHA: ${{ github.sha }}
         run: |
           python3 .github/scripts/publish-matrix.py \
-            --run-number "$RUN_NUMBER" \
-            --run-attempt "$RUN_ATTEMPT" \
+            --git-sha "$GIT_SHA" \
             --repository "$IMAGE_NAME" > "$RUNNER_TEMP/matrix.json"
           echo "matrix=$(jq -c . "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
           jq . "$RUNNER_TEMP/matrix.json"
@@ -246,18 +286,14 @@ jobs:
           VERSION: ${{ matrix.version }}
           FLAVOR: ${{ matrix.flavor }}
           BRANCH: ${{ matrix.branch }}
-          # The attempt is resolved here, not read from the prepare output: a
-          # partial re-run reuses that output but still gets a fresh attempt.
-          RUN_NUMBER: ${{ matrix.run_number }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
+          GIT_SHA: ${{ matrix.git_sha }}
           LATEST: ${{ matrix.latest }}
         run: |
           set -- \
             --version "$VERSION" \
             --flavor "$FLAVOR" \
             --branch "$BRANCH" \
-            --run-number "$RUN_NUMBER" \
-            --run-attempt "$RUN_ATTEMPT"
+            --git-sha "$GIT_SHA"
           if [ "$LATEST" = "true" ]; then
             set -- "$@" --latest
           fi
@@ -286,7 +322,7 @@ jobs:
           sbom: true
           cache-from: type=gha,scope=${{ matrix.key }}
           cache-to: type=gha,mode=max,scope=${{ matrix.key }}
-          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.tags.outputs.unique }},push=true,oci-mediatypes=true
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ matrix.repository }}:${{ steps.tags.outputs.unique }},push=true,oci-mediatypes=true
       - name: Build candidate image (offline dry run)
         id: build_local
         if: ${{ needs.prepare.outputs.dry_run == 'true' }}
@@ -301,7 +337,7 @@ jobs:
             POSTFIX_KEY_FILE=${{ needs.prepare.outputs.source_key_file }}
             POSTFIX_FINGERPRINT=${{ needs.prepare.outputs.source_fingerprint }}
           load: true
-          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.tags.outputs.unique }}
+          tags: ${{ env.REGISTRY }}/${{ matrix.repository }}:${{ steps.tags.outputs.unique }}
           cache-from: type=gha,scope=${{ matrix.key }}
           cache-to: type=gha,mode=max,scope=${{ matrix.key }}
       - name: Resolve candidate digest
@@ -330,14 +366,14 @@ jobs:
       - name: Pull exact candidate digest
         if: ${{ needs.prepare.outputs.dry_run != 'true' }}
         env:
-          REF: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.digest.outputs.digest }}
+          REF: ${{ env.REGISTRY }}/${{ matrix.repository }}@${{ steps.digest.outputs.digest }}
         run: docker pull "$REF"
       - name: Resolve exact image reference for tests
         id: candidate
         env:
           DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
           DIGEST: ${{ steps.digest.outputs.digest }}
-          REPOSITORY: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          REPOSITORY: ${{ env.REGISTRY }}/${{ matrix.repository }}
           UNIQUE_TAG: ${{ steps.tags.outputs.unique }}
         run: |
           set -eu
@@ -405,8 +441,7 @@ jobs:
           BRANCH: ${{ matrix.branch }}
           FLAVOR: ${{ matrix.flavor }}
           KEY: ${{ matrix.key }}
-          RUN_NUMBER: ${{ matrix.run_number }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
+          GIT_SHA: ${{ matrix.git_sha }}
           LATEST: ${{ matrix.latest }}
           DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
           DIGEST: ${{ steps.digest.outputs.digest }}
@@ -416,10 +451,9 @@ jobs:
             --version "$VERSION" \
             --flavor "$FLAVOR" \
             --branch "$BRANCH" \
-            --run-number "$RUN_NUMBER" \
-            --run-attempt "$RUN_ATTEMPT" \
+            --git-sha "$GIT_SHA" \
             --latest "$LATEST" \
-            --repository "$REGISTRY/$IMAGE_NAME" \
+            --repository "$REGISTRY/${{ matrix.repository }}" \
             --digest "$DIGEST" \
             --output "$RUNNER_TEMP/digest.json"
           if [ "$DRY_RUN" = "true" ]; then
@@ -479,7 +513,7 @@ jobs:
       - name: Attest pushed digest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-name: ${{ env.REGISTRY }}/${{ matrix.repository }}
           subject-digest: ${{ steps.subject.outputs.digest }}
           push-to-registry: true
 
@@ -583,17 +617,32 @@ jobs:
             echo 'live alias promotion requires refs/heads/main' >&2
             exit 1
           fi
-          python3 .github/scripts/promote-tags.py promote \
-            --digests-dir "$RUNNER_TEMP/digests" \
-            --expected-matrix "$RUNNER_TEMP/expected/matrix.json" \
-            --repository "$REGISTRY/$IMAGE_NAME" \
-            --record "$RUNNER_TEMP/promotion-record.json"
+          for repository in "$REGISTRY/$IMAGE_NAME" "$REGISTRY/$IMAGE_NAME-dev"; do
+            slug=$(printf '%s' "$repository" | tr '/:' '__')
+            work="$RUNNER_TEMP/promote/$slug"
+            mkdir -p "$work/digests"
+            jq --arg name "${repository#"$REGISTRY/"}" \
+              '{include: [.include[] | select(.repository == $name)]}' \
+              "$RUNNER_TEMP/expected/matrix.json" > "$work/matrix.json"
+            for digest_file in "$RUNNER_TEMP"/digests/*/digest.json; do
+              [ -f "$digest_file" ] || continue
+              [ "$(jq -er '.repository' "$digest_file")" = "$repository" ] || continue
+              entry=$(basename "$(dirname "$digest_file")")
+              mkdir -p "$work/digests/$entry"
+              cp "$digest_file" "$work/digests/$entry/digest.json"
+            done
+            python3 .github/scripts/promote-tags.py promote \
+              --digests-dir "$work/digests" \
+              --expected-matrix "$work/matrix.json" \
+              --repository "$repository" \
+              --record "$work/promotion-record.json"
+          done
       - name: Upload promotion audit record
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: promotion-record-a${{ github.run_attempt }}
-          path: ${{ runner.temp }}/promotion-record.json
+          path: ${{ runner.temp }}/promote/
           # Early guards can refuse before a record exists; do not mask that
           # primary failure with a secondary missing-artifact error.
           if-no-files-found: warn
@@ -607,6 +656,7 @@ jobs:
         needs.prepare.result == 'success' &&
         needs.prepare.outputs.operation == 'promote' &&
         needs.prepare.outputs.dry_run != 'true' &&
+        needs.prepare.outputs.release == 'true' &&
         needs.build.result == 'success' &&
         needs.attest.result == 'success' &&
         needs.promote.result == 'success' &&
@@ -640,7 +690,7 @@ jobs:
           path: ${{ runner.temp }}/scan
       - name: Generate release notes
         env:
-          REPOSITORY: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          REPOSITORY: ${{ env.REGISTRY }}/${{ matrix.repository }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           COMMIT: ${{ github.sha }}
@@ -658,7 +708,7 @@ jobs:
             --provenance-url "$PROVENANCE_URL" \
             --scan-url "$SCAN_URL" \
             --output "$RUNNER_TEMP/release-notes.md"
-      - name: Create or update GitHub Release
+      - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ matrix.version }}
@@ -666,41 +716,30 @@ jobs:
           LATEST: ${{ matrix.latest }}
         run: |
           set -eu
-          suffix=""
-          [ "$FLAVOR" = "dev" ] && suffix="-dev"
-          release_tag="v${VERSION}${suffix}"
+          unique=$(jq -er '.unique' "$RUNNER_TEMP/digest/digest.json")
+          release_tag="v${unique}"
+          if [ "$FLAVOR" = "dev" ]; then
+            release_tag="${release_tag}-dev"
+          fi
           scan_dir="$RUNNER_TEMP/scan"
           if [ "$LATEST" = "true" ]; then
             latest_flag="--latest"
           else
             latest_flag="--latest=false"
           fi
-          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release edit "$release_tag" \
-              --repo "$GITHUB_REPOSITORY" \
-              --notes-file "$RUNNER_TEMP/release-notes.md" \
-              "$latest_flag"
-            gh release upload "$release_tag" \
-              --repo "$GITHUB_REPOSITORY" \
-              CHANGELOG.md \
-              "$scan_dir/result.txt" \
-              "$scan_dir/sbom.json" \
-              "$scan_dir/vuln.json" \
-              "$scan_dir/scan-metadata.json" \
-              --clobber
-          else
-            gh release create "$release_tag" \
-              --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
-              --title "$release_tag" \
-              --notes-file "$RUNNER_TEMP/release-notes.md" \
-              "$latest_flag" \
-              CHANGELOG.md \
-              "$scan_dir/result.txt" \
-              "$scan_dir/sbom.json" \
-              "$scan_dir/vuln.json" \
-              "$scan_dir/scan-metadata.json"
-          fi
+          # Releases are immutable history: never edit or overwrite an existing
+          # one. A colliding tag fails instead of silently rewriting it.
+          gh release create "$release_tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$release_tag" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            "$latest_flag" \
+            CHANGELOG.md \
+            "$scan_dir/result.txt" \
+            "$scan_dir/sbom.json" \
+            "$scan_dir/vuln.json" \
+            "$scan_dir/scan-metadata.json"
 
   # Deliberately separate from the live promoter: this job can never push or
   # mutate aliases and therefore does not need packages: write.
@@ -759,18 +798,33 @@ jobs:
       - name: Plan aliases from fake digests
         run: |
           set -eu
-          python3 .github/scripts/promote-tags.py promote \
-            --digests-dir "$RUNNER_TEMP/digests" \
-            --expected-matrix "$RUNNER_TEMP/expected/matrix.json" \
-            --repository "$REGISTRY/$IMAGE_NAME" \
-            --dry-run --fake-digests \
-            --record "$RUNNER_TEMP/promotion-record.json"
+          for repository in "$REGISTRY/$IMAGE_NAME" "$REGISTRY/$IMAGE_NAME-dev"; do
+            slug=$(printf '%s' "$repository" | tr '/:' '__')
+            work="$RUNNER_TEMP/promote/$slug"
+            mkdir -p "$work/digests"
+            jq --arg name "${repository#"$REGISTRY/"}" \
+              '{include: [.include[] | select(.repository == $name)]}' \
+              "$RUNNER_TEMP/expected/matrix.json" > "$work/matrix.json"
+            for digest_file in "$RUNNER_TEMP"/digests/*/digest.json; do
+              [ -f "$digest_file" ] || continue
+              [ "$(jq -er '.repository' "$digest_file")" = "$repository" ] || continue
+              entry=$(basename "$(dirname "$digest_file")")
+              mkdir -p "$work/digests/$entry"
+              cp "$digest_file" "$work/digests/$entry/digest.json"
+            done
+            python3 .github/scripts/promote-tags.py promote \
+              --digests-dir "$work/digests" \
+              --expected-matrix "$work/matrix.json" \
+              --repository "$repository" \
+              --dry-run --fake-digests \
+              --record "$work/promotion-record.json"
+          done
       - name: Upload dry-run promotion record
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: promotion-dry-run-record-a${{ github.run_attempt }}
-          path: ${{ runner.temp }}/promotion-record.json
+          path: ${{ runner.temp }}/promote/
           if-no-files-found: warn
 
   rollback:
@@ -849,10 +903,15 @@ jobs:
           ROLLBACK_DIGEST: ${{ inputs.rollback_digest }}
           ROLLBACK_ALIASES: ${{ inputs.rollback_aliases }}
           ROLLBACK_APPROVAL: ${{ inputs.rollback_approval }}
+          ROLLBACK_REPOSITORY: ${{ inputs.rollback_repository }}
         run: |
           set -eu
+          case "$ROLLBACK_REPOSITORY" in
+            "$IMAGE_NAME"|"$IMAGE_NAME-dev") ;;
+            *) echo "unsupported rollback repository: $ROLLBACK_REPOSITORY" >&2; exit 1 ;;
+          esac
           python3 .github/scripts/promote-tags.py rollback \
-            --repository "$REGISTRY/$IMAGE_NAME" \
+            --repository "$REGISTRY/$ROLLBACK_REPOSITORY" \
             --target-digest "$ROLLBACK_DIGEST" \
             --aliases "$ROLLBACK_ALIASES" \
             --approval "$ROLLBACK_APPROVAL" \

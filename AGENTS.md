@@ -26,6 +26,7 @@ builds and tests. See `docs/platforms.md` for the remaining acceptance gates.
 
 - `Dockerfile` — multi-stage source build and runtime image
 - `versions/postfix.json` — supported releases and signer metadata
+- `versions/image.json` — human-owned image compatibility version
 - `keys/wietse.gpg` — pinned upstream signing key
 - `scripts/manifest.py` — manifest reader/validator and build-matrix source
 - `scripts/tags.py` — SemVer-compatible tag generator
@@ -50,7 +51,7 @@ builds and tests. See `docs/platforms.md` for the remaining acceptance gates.
 Do not change these interfaces without updating tests and documentation:
 
 - `python3 scripts/manifest.py latest-version`
-- `python3 scripts/tags.py --version ... --flavor ... --branch ... --run-number ... --run-attempt ... [--mode build|all]`
+- `python3 scripts/tags.py --version ... --flavor ... --branch ... --git-sha ... [--mode build|all]`
 - `tests/e2e.sh <image-ref>`
 - `sh tests/fetch-postfix.sh` (no token or network required)
 - Docker build arguments `BASE_IMAGE` and `POSTFIX_VERSION`
@@ -68,6 +69,8 @@ Do not change these interfaces without updating tests and documentation:
   configuration in the root `renovate.json` and never add post-upgrade
   commands. Automerge is limited to low-risk updates because `ci-success` is a
   required check; major/minor and support-policy changes need manual review.
+  Never change `versions/image.json` from Renovate: the compatibility version is
+  human-owned and bumped only for verified incompatible changes.
   See `docs/renovate.md` for the live-update safety gates.
 - Publishing scans must use pinned Trivy against the exact pushed digest and
   verify the report target against that digest. Missing scanners,

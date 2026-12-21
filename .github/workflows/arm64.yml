@@ -108,13 +108,11 @@ jobs:
       - name: Generate standard and dev matrix
         id: matrix
         env:
-          RUN_NUMBER: ${{ github.run_number }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
+          GIT_SHA: ${{ github.sha }}
         run: |
           set -eu
           python3 .github/scripts/publish-matrix.py \
-            --run-number "$RUN_NUMBER" \
-            --run-attempt "$RUN_ATTEMPT" \
+            --git-sha "$GIT_SHA" \
             --repository "$IMAGE_PREFIX" > "$RUNNER_TEMP/arm64-matrix.json"
           jq --arg image_prefix "$IMAGE_PREFIX" \
             '.include |= map(.image = ($image_prefix + ":" + .version + "-" + .flavor))' \

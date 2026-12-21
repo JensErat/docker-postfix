@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Promote mutable image aliases only after every matrix build succeeded.
 
-Build jobs push immutable, run-scoped tags and emit one digest artifact each.
+Build jobs push immutable composite tags and emit one digest artifact each.
 This script is the only place that moves mutable aliases (exact version,
 branch, major, `latest`, and the dev version tag). It never builds an image and
 never reads a mutable tag as a source: every alias points at a digest produced
@@ -102,7 +102,7 @@ def fake_digest(entry: dict) -> str:
     """Deterministic stand-in digest used only by the dry-run mode."""
     seed = "|".join(
         str(entry.get(field, ""))
-        for field in ("version", "flavor", "branch", "run_number", "run_attempt")
+        for field in ("version", "flavor", "branch", "git_sha")
     ).encode("utf-8")
     return "sha256:" + hashlib.sha256(seed).hexdigest()
 
@@ -111,8 +111,7 @@ def make_entry(
     version: str,
     flavor: str,
     branch: str,
-    run_number: int,
-    run_attempt: int,
+    git_sha: str,
     latest: bool,
     *,
     digest: str = "",
@@ -120,15 +119,14 @@ def make_entry(
     dry_run: bool = False,
 ) -> dict:
     """Build one digest artifact, deriving all tag names from scripts/tags.py."""
-    all_tags = tags_module.tags(version, flavor, branch, run_number, run_attempt, latest)
+    all_tags = tags_module.tags(version, flavor, branch, git_sha, latest)
     return {
         "repository": repository,
         "version": version,
         "branch": branch,
         "flavor": flavor,
         "key": f"{flavor}-{version}",
-        "run_number": run_number,
-        "run_attempt": run_attempt,
+        "git_sha": git_sha,
         "latest": latest,
         "unique": all_tags[0],
         "aliases": all_tags[1:],
@@ -141,7 +139,7 @@ def validate_entry(entry: dict, *, allow_fake: bool, repository: str) -> dict:
     """Validate a digest artifact and fill an absent digest with a fake one."""
     required = (
         "repository", "version", "branch", "flavor", "key",
-        "run_number", "run_attempt", "latest", "aliases", "dry_run",
+        "git_sha", "latest", "aliases", "dry_run",
     )
     missing = [field for field in required if field not in entry]
     if missing:
@@ -153,8 +151,7 @@ def validate_entry(entry: dict, *, allow_fake: bool, repository: str) -> dict:
     if entry["flavor"] not in {"standard", "dev"}:
         raise PromotionError(f"{key}: unknown flavor {entry['flavor']!r}")
     try:
-        run_number = int(entry["run_number"])
-        run_attempt = int(entry["run_attempt"])
+        git_sha = str(entry["git_sha"])
         latest = as_bool(entry["latest"])
         dry_run = as_bool(entry["dry_run"])
     except (TypeError, ValueError) as error:
@@ -162,7 +159,7 @@ def validate_entry(entry: dict, *, allow_fake: bool, repository: str) -> dict:
 
     expected = tags_module.tags(
         str(entry["version"]), entry["flavor"], str(entry["branch"]),
-        run_number, run_attempt, latest,
+        git_sha, latest,
     )
     unique, aliases = expected[0], expected[1:]
     if entry.get("unique", unique) != unique:
@@ -171,11 +168,10 @@ def validate_entry(entry: dict, *, allow_fake: bool, repository: str) -> dict:
         raise PromotionError(f"{key}: aliases do not match scripts/tags.py")
 
     for alias in aliases:
-        if entry["flavor"] == "dev":
-            if not DEV_ALIAS_RE.fullmatch(alias):
-                raise PromotionError(f"{key}: non-SemVer dev alias {alias!r}")
-        elif not STANDARD_ALIAS_RE.fullmatch(alias):
-            raise PromotionError(f"{key}: invalid standard alias {alias!r}")
+        if not alias_accepts_version(alias, str(entry["version"])):
+            raise PromotionError(f"{key}: invalid alias {alias!r}")
+        if entry["flavor"] == "dev" and alias == "latest":
+            raise PromotionError(f"{key}: dev image must not own the latest alias")
 
     digest = str(entry.get("digest") or "")
     if digest:
@@ -252,7 +248,7 @@ def build_plan(
         seen.add(key)
 
         wanted = expected_by_key[key]
-        for field in ("version", "branch", "flavor", "run_number", "run_attempt", "latest"):
+        for field in ("version", "branch", "flavor", "git_sha", "latest"):
             if raw.get(field) != wanted.get(field):
                 raise PromotionError(f"{key}: {field} does not match the expected matrix")
         normalized.append(validate_entry(raw, allow_fake=allow_fake, repository=repository))
@@ -265,12 +261,12 @@ def build_plan(
             + "so prepare and every build share the current attempt"
         )
 
-    # A partial re-run can leave successful artifacts from an earlier attempt
+    # A partial re-run can leave successful artifacts from an earlier revision
     # alongside fresh ones. Never promote such a mixture: the immutable tags
-    # would describe more than one attempt of the same workflow run.
-    attempts = {(int(entry["run_number"]), int(entry["run_attempt"])) for entry in normalized}
-    if len(attempts) != 1:
-        raise PromotionError(f"mixed run attempts across digest artifacts: {sorted(attempts)}")
+    # would describe more than one revision of the same workflow run.
+    revisions = {entry["git_sha"] for entry in normalized}
+    if len(revisions) != 1:
+        raise PromotionError(f"mixed git revisions across digest artifacts: {sorted(revisions)}")
 
     # One digest must not be claimed by two matrix keys. Otherwise the same
     # tested image could be promoted under two unrelated aliases, hiding a
@@ -851,8 +847,7 @@ def sample_matrix() -> dict:
                 "target": "runtime" if flavor == "standard" else "dev",
                 "latest": flavor == "standard" and version == "3.11.8",
                 "key": f"{flavor}-{version}",
-                "run_number": 42,
-                "run_attempt": 1,
+                "git_sha": "a" * 40,
                 "repository": REPOSITORY,
             })
     return {"include": include}
@@ -863,7 +858,7 @@ def sample_entries(matrix: dict | None = None) -> list[dict]:
     return [
         make_entry(
             item["version"], item["flavor"], item["branch"],
-            item["run_number"], item["run_attempt"], item["latest"],
+            item["git_sha"], item["latest"],
             digest=fake_digest(item), dry_run=True,
         )
         for item in matrix["include"]
@@ -915,7 +910,7 @@ def self_test() -> None:
     assert "3" in aliases and "latest" in aliases
     assert "3.11.8-dev" in aliases and "3.8.22-dev" in aliases
     assert "dev" not in aliases and "3.11-dev" not in aliases
-    assert not any(item["alias"].startswith("3.11.8-42.") for item in plan)
+    assert not any(item["alias"] == tags_module.build_tag("3.11.8", "standard", "3.11", "a" * 40) for item in plan)
     assert len(normalized) == 8
     newest = next(entry for entry in normalized if entry["key"] == "standard-3.11.8")
     assert aliases["3"] == newest["digest"] == aliases["latest"]
@@ -966,7 +961,7 @@ def self_test() -> None:
     )
 
     extra = sample_entries(matrix) + [
-        make_entry("3.11.8", "dev", "3.11", 42, 1, False, digest=fake_digest({"version": "x"}))
+        make_entry("3.11.8", "dev", "3.11", "a" * 40, False, digest=fake_digest({"version": "x"}))
     ]
     expect_error(
         "duplicate artifact",
@@ -987,7 +982,7 @@ def self_test() -> None:
     next(
         item for item in mixed_matrix["include"]
         if item["key"] == "standard-3.11.8"
-    )["run_attempt"] = 2
+    )["git_sha"] = "b" * 40
     expect_error(
         "mixed run attempts",
         lambda: build_plan(
@@ -1224,11 +1219,11 @@ def self_test() -> None:
     expect_error("rollback target is newer", lambda: build_rollback_plan(
         rollback_digest, ["3.10"], ROLLBACK_APPROVAL, newer_target, current,
     ))
-    expect_error("immutable rollback alias", lambda: parse_rollback_aliases("3.10.15-42.1"))
+    expect_error("immutable rollback alias", lambda: parse_rollback_aliases(tags_module.build_tag("3.11.8", "standard", "3.11", "a" * 40)))
     expect_error("duplicate rollback alias", lambda: parse_rollback_aliases("latest,latest"))
 
     # Dry-run markers are mandatory and live promotion rejects marked artifacts.
-    marked = make_entry("3.11.8", "dev", "3.11", 42, 1, False, dry_run=True)
+    marked = make_entry("3.11.8", "dev", "3.11", "a" * 40, False, dry_run=True)
     assert validate_entry(marked, allow_fake=True, repository=REPOSITORY)["dry_run"] is True
     unmarked = dict(marked)
     unmarked.pop("dry_run")
@@ -1236,9 +1231,9 @@ def self_test() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "digest.json"
-        emitted = make_entry("3.11.8", "dev", "3.11", 42, 1, False)
+        emitted = make_entry("3.11.8", "dev", "3.11", "a" * 40, False)
         path.write_text(json.dumps(emitted), encoding="utf-8")
-        assert read_entries(Path(tmp))[0]["unique"] == "3.11.8-dev.42.1"
+        assert read_entries(Path(tmp))[0]["unique"] == emitted["unique"]
         assert read_entries(Path(tmp))[0]["aliases"] == ["3.11.8-dev"]
 
         # Exercise the real CLI boundary with fake digests: no registry read or
@@ -1380,8 +1375,7 @@ def main() -> int:
     emit.add_argument("--version", required=True)
     emit.add_argument("--flavor", required=True)
     emit.add_argument("--branch", required=True)
-    emit.add_argument("--run-number", type=int, required=True)
-    emit.add_argument("--run-attempt", type=int, required=True)
+    emit.add_argument("--git-sha", required=True)
     emit.add_argument("--latest", required=True)
     emit.add_argument("--digest", default="")
     emit.add_argument("--repository", default=REPOSITORY)
@@ -1413,7 +1407,7 @@ def main() -> int:
         return 0
     if args.command == "emit":
         entry = make_entry(
-            args.version, args.flavor, args.branch, args.run_number, args.run_attempt,
+            args.version, args.flavor, args.branch, args.git_sha,
             as_bool(args.latest), digest=args.digest, repository=args.repository,
             dry_run=args.dry_run,
         )

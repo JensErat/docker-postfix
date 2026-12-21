@@ -12,8 +12,7 @@ PLATFORM ?= linux/amd64
 
 # Local matrix settings; CI can override these per run.
 IMAGE_PREFIX ?= jenserat/postfix
-RUN_NUMBER ?= 1
-RUN_ATTEMPT ?= 1
+GIT_SHA := $(shell git rev-parse HEAD)
 
 # Emits one line per supported release: <version> <branch>.
 # Keep this as a command, not a $(shell ...) result: make collapses newlines
@@ -115,9 +114,9 @@ build-all:
 	printf '%s\n' "$$matrix" | while read -r version branch; do \
 		[ -n "$$version" ] || continue; \
 		standard_tag=$$($(TAGS) --version "$$version" --flavor standard --branch "$$branch" \
-			--run-number $(RUN_NUMBER) --run-attempt $(RUN_ATTEMPT) | $(FIRST_TAG)); \
+			--git-sha "$(GIT_SHA)" | $(FIRST_TAG)); \
 		dev_tag=$$($(TAGS) --version "$$version" --flavor dev --branch "$$branch" \
-			--run-number $(RUN_NUMBER) --run-attempt $(RUN_ATTEMPT) | $(FIRST_TAG)); \
+			--git-sha "$(GIT_SHA)" | $(FIRST_TAG)); \
 		echo "==> $(IMAGE_PREFIX):$$standard_tag (standard / runtime target)"; \
 		DOCKER_BUILDKIT=1 docker build \
 			--platform "$(PLATFORM)" \
@@ -151,7 +150,7 @@ e2e-all: build-all
 	printf '%s\n' "$$matrix" | while read -r version branch; do \
 		[ -n "$$version" ] || continue; \
 		standard_tag=$$($(TAGS) --version "$$version" --flavor standard --branch "$$branch" \
-			--run-number $(RUN_NUMBER) --run-attempt $(RUN_ATTEMPT) | $(FIRST_TAG)); \
+			--git-sha "$(GIT_SHA)" | $(FIRST_TAG)); \
 		DOCKER_DEFAULT_PLATFORM="$(PLATFORM)" \
 			sh scripts/e2e-for-version.sh "$$version" "$(IMAGE_PREFIX):$$standard_tag"; \
 	done
