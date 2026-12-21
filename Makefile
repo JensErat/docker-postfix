@@ -1,4 +1,4 @@
-BASE_IMAGE ?= debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+BASE_IMAGE ?= $(shell sed -n 's/^ARG BASE_IMAGE=//p' Dockerfile)
 MANIFEST := python3 scripts/manifest.py
 TAGS := python3 scripts/tags.py
 FIRST_TAG := python3 -c 'import json,sys; print(json.load(sys.stdin)[0])'

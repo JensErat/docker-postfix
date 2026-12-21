@@ -5,7 +5,7 @@ name: Build and test (reusable)
 # one job and adding 3.8-3.11 expands it without editing this file.
 #
 # No credentials are used here: the image is built locally and never pushed to
-# a registry. BASE_IMAGE comes from the pinned Makefile value; the source
+# a registry. BASE_IMAGE comes from the pinned Dockerfile value; the source
 # mirror, key file and fingerprint come from the validated manifest via
 # scripts/manifest.py. All three are passed explicitly to every build so a
 # manifest rotation cannot be silently ignored in CI.
@@ -105,8 +105,8 @@ jobs:
         run: |
           set -eu
           # Keep the Makefile's pinned base image as the single source of truth.
-          base_image=$(sed -n 's/^BASE_IMAGE ?= //p' Makefile)
-          [ -n "$base_image" ] || { echo 'no BASE_IMAGE in Makefile' >&2; exit 1; }
+          base_image=$(sed -n 's/^ARG BASE_IMAGE=//p' Dockerfile)
+          [ -n "$base_image" ] || { echo 'no BASE_IMAGE in Dockerfile' >&2; exit 1; }
           for value in "$MIRROR" "$KEY_FILE" "$FINGERPRINT"; do
             [ -n "$value" ] || { echo 'manifest source build args are empty; refusing to use Dockerfile defaults' >&2; exit 1; }
           done

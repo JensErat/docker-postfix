@@ -104,6 +104,13 @@
       "addLabels": ["manual-review"]
     },
     {
+      "description": "Debian base-image point releases and digest rebuilds may automerge after ci-success; major upgrades stay manual",
+      "matchManagers": ["dockerfile"],
+      "matchDepNames": ["debian"],
+      "matchUpdateTypes": ["minor", "patch", "digest", "pin", "pinDigest"],
+      "automerge": true
+    },
+    {
       "description": "CI and Renovate configuration changes always need manual review",
       "matchFileNames": ["renovate.json"],
       "automerge": false,

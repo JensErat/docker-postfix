@@ -32,8 +32,6 @@ promotion creates or updates the release.
 - `matrix.latest` marks only the newest standard release as the GitHub
   repository's latest release; dev and older releases explicitly opt out in both
   the create and update paths.
-- Scheduled publishing disables Docker cache to refresh Debian packages without
-  running `apt-get upgrade`, `apt-get dist-upgrade`, or `apt dist-upgrade`.
 
 ## [Unreleased]
 
@@ -46,6 +44,13 @@ promotion creates or updates the release.
 
 ### Changed
 
+- The Debian base image is pinned by minor+patch tag and digest in the
+  Dockerfile, the single source read by every workflow. Renovate updates the tag
+  and digest, and point-release or digest updates may automerge after
+  `ci-success`.
+- The nightly scheduled rebuild was removed. Base-image updates now arrive as
+  Renovate pull requests, and merging one triggers the normal publish and
+  GitHub Release update.
 - Postfix source integrity is now verified by the pinned upstream GPG signer at
   build time. The `renovate-checksum` workflow, the `POSTFIX_SHA256` build
   argument, and the manifest checksum field were removed, so a Renovate version

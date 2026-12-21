@@ -15,8 +15,8 @@ the mail queue and Postfix-owned data on volumes.
 - Renovate is configured at the repository root (`renovate.json`) for the
   organization's central Renovate instance. This repository does not run
   Renovate itself; the instance sets its dry-run or live mode.
-- GHCR publishing is implemented. The `publish` workflow triggers on `main`, a
-  daily schedule, or manual dispatch; live registry writes are gated to `main`.
+- GHCR publishing is implemented. The `publish` workflow triggers on pushes to
+  `main` or manual dispatch; live registry writes are gated to `main`.
   Build jobs push immutable run-scoped tags, and a separate job promotes aliases
   only after the whole matrix and attestation pass. Do not assume a registry
   alias exists until the workflow has completed successfully. The GHCR package
@@ -293,7 +293,7 @@ source is unchanged and no shim ships in either runtime image.
   [Renovate operations](docs/renovate.md) for configuration details and local
   validation.
 - **Publishing to GHCR** is implemented in `.github/workflows/publish.yml` but
-  triggers only on `main`, a daily schedule, or manual dispatch. Each build job
+  triggers only on pushes to `main` or manual dispatch. Each build job
   pushes one immutable run-scoped tag. Pinned Trivy then scans that exact
   `repository@sha256:...` reference from the registry; live scans never fall back
   to a local image. Missing scanners, scanner errors, malformed reports, report
@@ -305,9 +305,9 @@ source is unchanged and no shim ships in either runtime image.
   without GHCR credentials or registry writes. Do not assume a registry alias
   exists until the workflow has run successfully on `main`.
   `publish.yml` validates `CHANGELOG.md` against the parent manifest before
-  building. Scheduled rebuilds use `no-cache` to refresh Debian packages without
-  `apt-get upgrade`, `apt-get dist-upgrade`, or `apt dist-upgrade`; ordinary
-  pushes keep cache. After successful promotion, the `release` job creates or
+  building. The base image is pinned by minor+patch tag and digest in the
+  Dockerfile; Renovate proposes point-release and digest updates, and merging one
+  triggers a publish. After successful promotion, the `release` job creates or
   updates GitHub Releases per published standard/dev image, carrying the full
   changelog, immutable tag, image digest, provenance/SBOM and scan links, and
   attaching `CHANGELOG.md`, `result.txt`, `sbom.json`, `vuln.json`, and

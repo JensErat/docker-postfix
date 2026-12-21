@@ -45,8 +45,6 @@ name: Publish images
 on:
   push:
     branches: [main]
-  schedule:
-    - cron: '31 3 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -139,9 +137,8 @@ jobs:
             exit 1
           else
             echo "operation=promote" >> "$GITHUB_OUTPUT"
-            # Live publishing is only reachable from the main branch. A scheduled
-            # run uses the default branch and a dispatch can pick any ref, so both
-            # are forced into dry-run mode off main.
+            # Live publishing is only reachable from the main branch. A dispatch
+            # can pick any ref, so it is forced into dry-run mode off main.
             if [ "$INPUT_DRY_RUN" = "true" ] || [ "$EVENT_NAME" = "pull_request" ] || [ "$REF" != "refs/heads/main" ]; then
               echo "dry_run=true" >> "$GITHUB_OUTPUT"
               echo "forcing dry-run: ref=$REF event=$EVENT_NAME input=$INPUT_DRY_RUN" >&2
@@ -230,8 +227,8 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Resolve pinned base image
         run: |
-          base_image=$(sed -n 's/^BASE_IMAGE ?= //p' Makefile)
-          [ -n "$base_image" ] || { echo 'no BASE_IMAGE in Makefile' >&2; exit 1; }
+          base_image=$(sed -n 's/^ARG BASE_IMAGE=//p' Dockerfile)
+          [ -n "$base_image" ] || { echo 'no BASE_IMAGE in Dockerfile' >&2; exit 1; }
           echo "BASE_IMAGE=$base_image" >> "$GITHUB_ENV"
       - name: Require manifest source build args
         env:
@@ -287,7 +284,6 @@ jobs:
             POSTFIX_FINGERPRINT=${{ needs.prepare.outputs.source_fingerprint }}
           provenance: mode=max
           sbom: true
-          no-cache: ${{ github.event_name == 'schedule' }}
           cache-from: type=gha,scope=${{ matrix.key }}
           cache-to: type=gha,mode=max,scope=${{ matrix.key }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.tags.outputs.unique }},push=true,oci-mediatypes=true

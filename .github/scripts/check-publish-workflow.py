@@ -193,12 +193,6 @@ def check_workflow(workflow: str) -> None:
         "publish must self-test release-notes generation",
     )
 
-    build = job_block(workflow, "build")
-    require(
-        "no-cache: ${{ github.event_name == 'schedule' }}" in build,
-        "scheduled rebuilds must disable cache to refresh base-image packages",
-    )
-
     release = job_block(workflow, "release")
     require("needs: [prepare, build, attest, promote]" in release, "GitHub Releases must run after promotion")
     require("    if: >-\n" in release, "GitHub Releases must retain an explicit result gate")
@@ -311,15 +305,6 @@ def self_test(workflow: str) -> None:
         workflow.replace(attest, overbroad_attest, 1),
         "over-broad contents permission",
         "unexpected attestation permissions",
-    )
-
-    build = job_block(workflow, "build")
-    no_cache = "no-cache: ${{ github.event_name == 'schedule' }}"
-    require(no_cache in build, "scheduled no-cache mutation did not apply")
-    expect_mutation_failure(
-        workflow.replace(no_cache, "no-cache: false", 1),
-        "scheduled cache bust removed",
-        "scheduled rebuilds must disable cache",
     )
 
     release = job_block(workflow, "release")
@@ -469,7 +454,7 @@ def main() -> int:
         return 1
 
     if sys.argv[1:] == ["--self-test"]:
-        print("publish workflow mutation self-test passed (17 regressions rejected)")
+        print("publish workflow mutation self-test passed (16 regressions rejected)")
     else:
         print("publish workflow credential, digest, and promotion checks passed")
     return 0
