@@ -54,6 +54,7 @@ Optional inputs:
 | `SINK_READY_TIMEOUT` | `tests/e2e.sh` | seconds allowed for authenticated sink readiness (default 15) |
 | `MESSAGE_TIMEOUT` | `tests/e2e.sh` | seconds allowed for an exact sink message assertion (default 30) |
 | `POSTFIX_START_TIMEOUT` | `tests/e2e.sh` | seconds allowed for `postfix status` after container start/restart (default 30) |
+| `E2E_DIAGNOSTICS_DIR` | `tests/e2e.sh` | where a startup-failure bundle (inspect, logs, mounts, events) is written; CI uploads it as an artifact (default `/tmp/postfix-e2e-diagnostics`) |
 | `STDOUT_PROOF_START_TIMEOUT` | `tests/e2e.sh` | seconds allowed for the daemon-start line to reach stdout (default 30) |
 | `STDOUT_PROOF_STOP_TIMEOUT` | `tests/e2e.sh` | seconds allowed for orderly termination of the stdout-proof container (default 15) |
 | `E2E_ONLY` | `tests/e2e.sh` | `all` (default) or `stop-during-delivery` to run only the shutdown lifecycle regression |
@@ -71,7 +72,13 @@ Optional inputs:
 | `TRIVY_CACHE_DIR` | `scripts/scan.py` | Trivy cache directory; defaults to `$XDG_CACHE_HOME/trivy` or `~/.cache/trivy` |
 
 All temporary directories live under `/tmp` (or `/tmp/opencode` for the
-per-version wrapper) and are removed on exit. Certificates and private keys are
+per-version wrapper) and are removed on exit. The exception is a startup-failure
+diagnostics bundle: `wait_for_postfix` copies the container's `docker inspect`,
+timestamped logs, filesystem diff, bind-mount contents, and Docker events plus
+host listener/disk state to `E2E_DIAGNOSTICS_DIR` before cleanup removes
+the container. The publish and reusable build-test workflows upload that
+directory as an artifact when the E2E step fails, so a transient startup failure
+remains diagnosable after the runner is gone. Certificates and private keys are
 generated into a temp directory, mounted read-only into the container, and
 never committed to this repository.
 

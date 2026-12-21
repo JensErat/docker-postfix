@@ -42,6 +42,14 @@ promotion creates or updates the release.
   read-only App token plumbing, and the post-upgrade command allowlist stay
   hard-coded and contract-tested.
 
+### Added
+
+- E2E startup failures now write a forensic bundle (full `docker inspect`,
+  timestamped logs, filesystem diff, bind-mount contents, Docker events, host
+  listener and disk state) to `E2E_DIAGNOSTICS_DIR`, uploaded as a 30-day CI
+  artifact. The hardened restart smoke uses its own host port and clears a
+  stale `master.pid` after the verified stop.
+
 ### Changed
 
 - The Debian base image is pinned by minor+patch tag and digest in the
