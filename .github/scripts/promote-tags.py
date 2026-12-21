@@ -912,7 +912,7 @@ def self_test() -> None:
     plan, normalized = build_plan(entries, matrix, repository=REPOSITORY)
     aliases = {item["alias"]: item["digest"] for item in plan}
     # 10 standard aliases (4 versions + 4 branches + major + latest) and
-    # 4 dev version aliases; dev run-scoped tags are immutable, not promoted.
+    # 4 dev version aliases; dev composite tags are immutable, not promoted.
     assert len(plan) == 14, (len(plan), sorted(aliases))
     assert "3.11.8" in aliases and "3.8.22" in aliases
     assert "3.11" in aliases and "3.8" in aliases
