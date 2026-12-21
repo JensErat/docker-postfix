@@ -280,11 +280,16 @@ def build_plan(
                 f"digest {digest} claimed by both {previous} and {entry['key']}"
             )
 
+    # Each product package is promoted separately, so a plan may contain only
+    # one flavor. Completeness of the artifact set is enforced by the workflow
+    # before this point; here every entry must belong to the requested product.
+    if not normalized:
+        raise PromotionError("expected matrix must contain at least one entry")
     standard = [entry for entry in normalized if entry["flavor"] == "standard"]
-    dev = [entry for entry in normalized if entry["flavor"] == "dev"]
-    if not standard or not dev:
-        raise PromotionError("expected matrix must contain both standard and dev entries")
-    winner = max(standard, key=lambda entry: version_key(str(entry["version"])))
+    winner = (
+        max(standard, key=lambda entry: version_key(str(entry["version"])))
+        if standard else None
+    )
 
     alias_to_digest: dict[str, str] = {}
     latest_owners: list[str] = []
@@ -294,7 +299,7 @@ def build_plan(
             # the newest standard release may claim them; older releases keep
             # their exact-version and branch aliases.
             if alias == "latest" or MAJOR_ALIAS_RE.fullmatch(alias):
-                if entry["key"] != winner["key"]:
+                if winner is None or entry["key"] != winner["key"]:
                     continue
                 if alias == "latest":
                     latest_owners.append(entry["key"])
@@ -303,13 +308,17 @@ def build_plan(
                 raise PromotionError(f"conflicting digests for alias {alias}")
             alias_to_digest[alias] = entry["digest"]
 
-    if latest_owners != [winner["key"]]:
-        raise PromotionError(
-            "latest alias must be owned by exactly the newest standard release "
-            f"({winner['key']}); found {latest_owners}"
-        )
-    if alias_to_digest.get("latest") != winner["digest"]:
-        raise PromotionError("latest alias does not resolve to the newest standard digest")
+    if winner is None:
+        if latest_owners or "latest" in alias_to_digest:
+            raise PromotionError("latest alias must not exist without a standard release")
+    else:
+        if latest_owners != [winner["key"]]:
+            raise PromotionError(
+                "latest alias must be owned by exactly the newest standard release "
+                f"({winner['key']}); found {latest_owners}"
+            )
+        if alias_to_digest.get("latest") != winner["digest"]:
+            raise PromotionError("latest alias does not resolve to the newest standard digest")
 
     digest_entries = {entry["digest"]: entry for entry in normalized}
     plan = [
@@ -912,6 +921,17 @@ def self_test() -> None:
     assert "dev" not in aliases and "3.11-dev" not in aliases
     assert not any(item["alias"] == tags_module.build_tag("3.11.8", "standard", "3.11", "a" * 40) for item in plan)
     assert len(normalized) == 8
+    # Each product package is promoted on its own, so a single-flavor plan is valid.
+    for flavor in ("standard", "dev"):
+        product = {
+            "include": [item for item in sample_matrix()["include"] if item["flavor"] == flavor]
+        }
+        product_plan, product_entries = build_plan(
+            sample_entries(product), product, repository=REPOSITORY
+        )
+        assert product_entries and all(entry["flavor"] == flavor for entry in product_entries)
+        product_aliases = {item["alias"] for item in product_plan}
+        assert ("latest" in product_aliases) is (flavor == "standard"), product_aliases
     newest = next(entry for entry in normalized if entry["key"] == "standard-3.11.8")
     assert aliases["3"] == newest["digest"] == aliases["latest"]
     assert all(DIGEST_RE.fullmatch(item["digest"]) for item in plan)
