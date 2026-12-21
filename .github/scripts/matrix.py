@@ -42,7 +42,6 @@ def build_matrix(releases: list[dict], flavor: str, image_prefix: str) -> dict:
             {
                 "version": version,
                 "branch": release["branch"],
-                "sha256": release["sha256"],
                 "flavor": flavor,
                 "target": TARGETS[flavor],
                 "image": f"{image_prefix}:{version}-{flavor}",
@@ -56,13 +55,12 @@ def self_test() -> int:
     if TARGETS != expected_targets:
         raise ValueError(f"unexpected flavor targets: {TARGETS!r}")
 
-    releases = [{"version": "3.11.8", "branch": "3.11", "sha256": "a" * 64}]
+    releases = [{"version": "3.11.8", "branch": "3.11"}]
     for flavor, target in expected_targets.items():
         matrix = build_matrix(releases, flavor, "postfix-ci")
         expected = {
             "version": "3.11.8",
             "branch": "3.11",
-            "sha256": "a" * 64,
             "flavor": flavor,
             "target": target,
             "image": f"postfix-ci:3.11.8-{flavor}",

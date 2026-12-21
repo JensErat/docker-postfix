@@ -35,10 +35,9 @@ the mail queue and Postfix-owned data on volumes.
 | 3.8 | 3.8.22 |
 <!-- supported-releases:end -->
 
-[`versions/postfix.json`](versions/postfix.json) is the source of truth. Each
-entry records an exact upstream tarball SHA-256. The direct tarball URL is
-`<source.baseUrl>/official/postfix-<version>.tar.gz`. `scripts/fetch-postfix.sh`
-downloads over HTTPS, checks the checksum, and verifies the detached GPG
+[`versions/postfix.json`](versions/postfix.json) is the source of truth. The
+direct tarball URL is `<source.baseUrl>/official/postfix-<version>.tar.gz`.
+`scripts/fetch-postfix.sh` downloads over HTTPS and verifies the detached GPG
 signature against the pinned key in `keys/wietse.gpg` and the pinned
 fingerprint in the manifest; verification is fail-closed. Out-of-support
 branches (3.7 and older) are not built or published by this project.
@@ -241,7 +240,7 @@ make e2e-all     # E2E test of each standard matrix image
 make build PLATFORM=linux/arm64 IMAGE=postfix:arm64
 make test  PLATFORM=linux/arm64 IMAGE=postfix:arm64
 
-sh tests/verify-postfix-upgrade.sh  # no-token GPG/checksum fail-closed tests
+sh tests/fetch-postfix.sh  # no-token GPG fail-closed source-fetch tests
 ```
 
 `PLATFORM` defaults to `linux/amd64` and is applied to image builds and the
@@ -288,12 +287,11 @@ source is unchanged and no shim ships in either runtime image.
   `renovate.json` and is run by the organization's central Renovate instance,
   not by a workflow in this repository. A custom manager changes only the
   `version` field, and the instance runs no repository scripts: no post-upgrade
-  command is configured. `.github/workflows/renovate-checksum.yml` verifies the
-  new tarball's GPG signature and pinned signer, then pushes the SHA-256 to the
-  Renovate branch. Adding a new branch is blocked by an explicit fail-closed
-  rule, and automerge rules stay dormant until branch protection requires
-  `ci-success`. See [Renovate operations](docs/renovate.md) for configuration
-  details and local validation.
+  command is configured. Every build verifies the new tarball's GPG signature
+  and pinned signer, so an invalid Renovate bump cannot pass `ci-success`.
+  Adding a new branch is blocked by an explicit fail-closed rule. See
+  [Renovate operations](docs/renovate.md) for configuration details and local
+  validation.
 - **Publishing to GHCR** is implemented in `.github/workflows/publish.yml` but
   triggers only on `main`, a daily schedule, or manual dispatch. Each build job
   pushes one immutable run-scoped tag. Pinned Trivy then scans that exact
@@ -318,7 +316,7 @@ source is unchanged and no shim ships in either runtime image.
   Release; dev and older releases opt out explicitly, so a dev image is never
   shown as latest.
 - **Failure tracking** records every failed run of the CI, publish,
-  upstream-audit, Renovate checksum, and native arm64 validation workflows in a
+  upstream-audit and native arm64 validation workflows in a
   single `ci-failure` issue: the first failure opens it, later ones append a
   comment with the run link and the failed jobs. Reruns are deduplicated by run
   ID and attempt, and the issue is closed by hand after triage.
@@ -338,9 +336,9 @@ artifacts are retained for 90 days. Treat these artifacts as part of the release
 record and archive them with the digest if longer retention is required.
 
 To roll back, redeploy a previously recorded digest or immutable build tag. Do
-not invent a checksum: [`versions/postfix.json`](versions/postfix.json) records
-the verified SHA-256 for every supported release. `make build-all` rebuilds any
-supported version with its own recorded checksum.
+not invent a version: [`versions/postfix.json`](versions/postfix.json) records
+the supported releases. `make build-all` rebuilds any supported version from
+its signed upstream source.
 
 Maintainers can also request an explicit registry rollback by dispatching
 `publish.yml` with `rollback: true`, `rollback_digest` (a `sha256:...` target
@@ -377,8 +375,7 @@ text is in [`LICENSE`](LICENSE) and is copied into the image at
 also copied into the runtime image at `/usr/share/doc/postfix/NOTICE` and
 `/usr/share/doc/postfix/source-manifest.json`; image metadata declares
 `org.opencontainers.image.licenses="EPL-2.0 OR IPL-1.0"`. Original contributions
-to this repository are offered under the same dual license. Source tarball URLs
-and SHA-256 values are recorded in [`versions/postfix.json`](versions/postfix.json).
+to this repository are offered under the same dual license. Source tarball URLs are recorded in [`versions/postfix.json`](versions/postfix.json).
 
 `make check` runs `python3 scripts/check-license.py` and its self-test. The
 check fails on missing license/notice markers, a missing manifest source URL, or

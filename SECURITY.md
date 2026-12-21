@@ -15,12 +15,11 @@ project.
 - Images are built only from upstream Postfix source tarballs. No distro
   Postfix package is installed.
 - `scripts/fetch-postfix.sh` downloads the tarball and its detached `.gpg2`
-  signature over HTTPS, refuses non-HTTPS redirects, checks the SHA-256 recorded
-  in [`versions/postfix.json`](versions/postfix.json), and verifies the signature
+  signature over HTTPS, refuses non-HTTPS redirects, and verifies the signature
   with the pinned keyring [`keys/wietse.gpg`](keys/wietse.gpg). It also binds
   GnuPG's `VALIDSIG` signer to the fingerprint
-  `622C7C012254C186677469C50C0B590E80CA15A7`. A failed download, checksum,
-  signature, or fingerprint check aborts the build.
+  `622C7C012254C186677469C50C0B590E80CA15A7`. A failed download, signature, or
+  fingerprint check aborts the build.
 - The base image is pinned by digest in the [`Makefile`](Makefile) (`debian:13-slim`
   at a recorded `sha256`), not by a mutable tag.
 - GitHub Actions and the lint/scan containers used in CI are pinned to commit
@@ -37,12 +36,11 @@ project.
   per-matrix reports, unfixed findings are not excluded, local Trivy
   ignore/config files cannot hide findings, and `ignore_unfixed=false`.
 - Renovate never executes repository code. It only bumps the `version` field in
-  the manifest; `.github/workflows/renovate-checksum.yml` downloads the new
-  tarball over HTTPS, verifies the detached signature against the pinned key and
-  `VALIDSIG` signer, and only then pushes the verified SHA-256 back to the
-  Renovate pull request branch. A failed verification leaves the manifest
-  unchanged. `tests/verify-postfix-upgrade.sh` exercises the success,
-  idempotency, and fail-closed paths without a token or network access.
+  the manifest. The build then downloads the new tarball over HTTPS and verifies
+  the detached signature against the pinned key and `VALIDSIG` signer before
+  compiling anything; a failed verification fails the required `ci-success`
+  check and blocks the merge. `tests/fetch-postfix.sh` exercises the success and
+  fail-closed paths without a token or network access.
   Renovate runs from the organization's central instance, so its dry-run or
   live mode is configured outside this repository. Its App token permissions and
   required external setup are documented in

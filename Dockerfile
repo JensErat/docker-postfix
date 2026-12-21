@@ -8,7 +8,6 @@ ARG BASE_IMAGE=debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089
 FROM ${BASE_IMAGE} AS build
 
 ARG POSTFIX_VERSION
-ARG POSTFIX_SHA256
 ARG POSTFIX_MIRROR=https://postfix.mirrors.ovh.net/postfix-release
 ARG POSTFIX_KEY_FILE=keys/wietse.gpg
 ARG POSTFIX_FINGERPRINT=622C7C012254C186677469C50C0B590E80CA15A7
@@ -42,7 +41,7 @@ ENV PATH="/usr/local/uname-shim:${PATH}"
 COPY ${POSTFIX_KEY_FILE} /tmp/wietse.gpg
 COPY scripts/fetch-postfix.sh /usr/local/bin/fetch-postfix
 RUN chmod 0755 /usr/local/bin/fetch-postfix \
-    && fetch-postfix "$POSTFIX_VERSION" "$POSTFIX_SHA256" /tmp/postfix.tar.gz \
+    && fetch-postfix "$POSTFIX_VERSION" /tmp/postfix.tar.gz \
     && mkdir /src \
     && tar -xzf /tmp/postfix.tar.gz -C /src --strip-components=1 \
     && rm -f /tmp/postfix.tar.gz /tmp/postfix.tar.gz.gpg2 /tmp/wietse.gpg
