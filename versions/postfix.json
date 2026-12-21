@@ -9,7 +9,7 @@
   "releases": [
     {
       "branch": "3.11",
-      "version": "3.11.7",
+      "version": "3.11.8",
       "sha256": "a2f3242345753448072177fae83c322a403c9263696996406201145dab8e8625",
       "supported": true
     },
