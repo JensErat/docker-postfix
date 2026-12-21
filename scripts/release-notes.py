@@ -84,7 +84,7 @@ def self_test() -> None:
         "version": "3.11.8",
         "flavor": "standard",
         "branch": "3.11",
-        "unique": "3.11.8-42.1",
+        "unique": "3.11.8_1_13.8_aabbccdd",
         "digest": "sha256:" + "a" * 64,
     }
     notes = generate_notes(
@@ -97,7 +97,7 @@ def self_test() -> None:
         provenance_url="https://github.com/example/docker-postfix/actions/runs/42",
         scan_url="https://github.com/example/docker-postfix/actions/runs/42/artifacts",
     )
-    assert "# 3.11.8-42.1" in notes
+    assert "# 3.11.8_1_13.8_aabbccdd" in notes
     assert "ghcr.io/example/docker-postfix@sha256:" + "a" * 64 in notes
     assert "## Changelog" in notes
     assert changelog.strip() in notes

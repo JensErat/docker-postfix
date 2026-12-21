@@ -17,7 +17,7 @@ the mail queue and Postfix-owned data on volumes.
   Renovate itself; the instance sets its dry-run or live mode.
 - GHCR publishing is implemented. The `publish` workflow triggers on pushes to
   `main` or manual dispatch; live registry writes are gated to `main`.
-  Build jobs push immutable run-scoped tags, and a separate job promotes aliases
+  Build jobs push immutable composite tags, and a separate job promotes aliases
   only after the whole matrix and attestation pass. Do not assume a registry
   alias exists until the workflow has completed successfully. The GHCR package
   is publicly visible; no registry credentials are needed to pull published
@@ -52,11 +52,14 @@ without its corresponding changelog entry.
 Both flavors are built from the same verified source; only runtime tooling
 differs.
 
-| Dockerfile target | Flavor | Contents |
-| --- | --- | --- |
-| `runtime` | standard | Postfix and its runtime libraries only |
-| `dev` | dev | Standard runtime plus basic support tools |
-| `standard` | standard | Alias of `runtime`; the default `docker build .` target |
+| Dockerfile target | Flavor | Published package | Contents |
+| --- | --- | --- | --- |
+| `runtime` | standard | `ghcr.io/jenserat/docker-postfix` | Postfix and its runtime libraries only |
+| `dev` | dev | `ghcr.io/jenserat/docker-postfix-dev` | Standard runtime plus basic support tools |
+| `standard` | standard | `ghcr.io/jenserat/docker-postfix` | Alias of `runtime`; the default `docker build .` target |
+
+The dev flavor is a separate product package, not another release of the
+standard image. Both packages use the same composite version string.
 
 `make build` builds the standard image from `--target runtime`. The dev image is
 built with `--target dev` and adds `vim-tiny`, `curl`, `bind9-dnsutils`
@@ -64,26 +67,54 @@ built with `--target dev` and adds `vim-tiny`, `curl`, `bind9-dnsutils`
 `strace`, `tcpdump`, and `less`. It contains no compilers, source trees, or apt
 cache. Use it for troubleshooting, not production.
 
-Tags come from `scripts/tags.py` and stay SemVer-compatible:
+## Release numbers
 
-```sh
-python3 scripts/tags.py --version 3.11.8 --flavor standard --branch 3.11 --run-number 42 --run-attempt 1
-# ["3.11.8-42.1"]                         immutable build tag (default)
+`scripts/tags.py` composes one canonical version string:
 
-python3 scripts/tags.py --version 3.11.8 --flavor standard --branch 3.11 --run-number 42 --run-attempt 1 --mode all --latest
-# ["3.11.8-42.1", "3.11.8", "3.11", "3", "latest"]
-
-python3 scripts/tags.py --version 3.11.8 --flavor dev --branch 3.11 --run-number 42 --run-attempt 1 --mode all
-# ["3.11.8-dev.42.1", "3.11.8-dev"]
+```text
+<postfix>_<image-compatibility>_<debian-point-release>_<git-short-sha>
+3.11.8_1_13.8_aabbccdd
 ```
 
-`<version>-<run>.<attempt>` and `<version>-dev.<run>.<attempt>` are immutable
-build tags. The standard flavor also yields the mutable aliases `<version>`,
-`<branch>`, and `<major>`, plus `latest` when `--latest` is passed. Local
-`make build` does not create those aliases: it uses `IMAGE`, which defaults to
+| Component | Meaning | Changes when |
+| --- | --- | --- |
+| `3.11.8` | Postfix version, the SemVer core | Renovate proposes a Postfix update |
+| `1` | Image compatibility version from [`versions/image.json`](versions/image.json) | A human verifies an incompatible image change |
+| `13.8` | Debian point release of the pinned base image | Renovate updates `BASE_IMAGE` |
+| `aabbccdd` | First 8 characters of the build commit | Every commit; a re-release needs a new commit |
+
+The string is used verbatim as the immutable Docker tag and as the
+`org.opencontainers.image.version` label. It is intentionally not SemVer: only
+the Postfix core is, while the other components are build metadata. Consumers
+can still map it with Renovate regex versioning; see
+[Using these images with Renovate](docs/using-with-renovate.md).
+
+```sh
+git_sha=$(git rev-parse HEAD)
+python3 scripts/tags.py --version 3.11.8 --flavor standard --branch 3.11 --git-sha "$git_sha"
+# ["3.11.8_1_13.8_<short>"]               immutable build tag (default)
+
+python3 scripts/tags.py --version 3.11.8 --flavor standard --branch 3.11 --git-sha "$git_sha" --mode all --latest
+# ["3.11.8_1_13.8_<short>", "3.11.8", "3.11", "3", "latest"]
+
+python3 scripts/tags.py --version 3.11.8 --flavor dev --branch 3.11 --git-sha "$git_sha" --mode all
+# ["3.11.8_1_13.8_<short>", "3.11.8-dev"]
+```
+
+The composite tag is immutable and identifies exactly one build. The standard
+package also yields the mutable aliases `<version>`, `<branch>`, and `<major>`,
+plus `latest` when `--latest` is passed. The dev package yields
+`<version>-dev`. Only the standard package owns `latest`. Local `make build`
+does not create those aliases: it uses `IMAGE`, which defaults to
 `jenserat/postfix:<version>-bootstrap`. The `publish` workflow owns alias
 promotion and is not active on feature branches. There is no generic `dev` or
 branch-level `3.11-dev` tag.
+
+Use an alias for a moving deployment and the composite tag or a digest for a
+reproducible one. Bump `compatibility` in `versions/image.json` only when a
+change is verified to be incompatible with existing deployments (for example a
+changed default user, removed configuration, or a different entrypoint
+contract); Renovate never changes it.
 
 ## Quickstart
 
@@ -249,9 +280,9 @@ runs on an amd64 host require a working arm64 emulator; native arm64 is preferre
 for acceptance. See [Platforms](docs/platforms.md) for base-image evidence, the
 manual CI workflow, and the remaining publication gates.
 
-`RUN_NUMBER` and `RUN_ATTEMPT` (both default to `1`) feed the tag generator for
-matrix builds; `IMAGE`, `IMAGE_PREFIX`, `BASE_IMAGE`, and `PLATFORM` are
-overridable in the [`Makefile`](Makefile). The E2E scripts accept an image
+`GIT_SHA` (from `git rev-parse HEAD`) feeds the tag generator for matrix builds;
+`IMAGE`, `IMAGE_PREFIX`, `BASE_IMAGE`, and `PLATFORM` are overridable in the
+[`Makefile`](Makefile). The E2E scripts accept an image
 reference directly, for example
 `tests/e2e.sh jenserat/postfix:3.11.8-bootstrap`; optional ports and
 dev-image inputs are listed in [`tests/README.md`](tests/README.md). Tests use
@@ -294,7 +325,7 @@ source is unchanged and no shim ships in either runtime image.
   validation.
 - **Publishing to GHCR** is implemented in `.github/workflows/publish.yml` but
   triggers only on pushes to `main` or manual dispatch. Each build job
-  pushes one immutable run-scoped tag. Pinned Trivy then scans that exact
+  pushes one immutable composite tag. Pinned Trivy then scans that exact
   `repository@sha256:...` reference from the registry; live scans never fall back
   to a local image. Missing scanners, scanner errors, malformed reports, report
   target/digest mismatches, missing database metadata, and unknown severities
@@ -307,14 +338,17 @@ source is unchanged and no shim ships in either runtime image.
   `publish.yml` validates `CHANGELOG.md` against the parent manifest before
   building. The base image is pinned by minor+patch tag and digest in the
   Dockerfile; Renovate proposes point-release and digest updates, and merging one
-  triggers a publish. After successful promotion, the `release` job creates or
-  updates GitHub Releases per published standard/dev image, carrying the full
-  changelog, immutable tag, image digest, provenance/SBOM and scan links, and
-  attaching `CHANGELOG.md`, `result.txt`, `sbom.json`, `vuln.json`, and
-  `scan-metadata.json`. Only the `release` job receives `contents: write`.
-  Only the newest standard image is marked as the repository's latest GitHub
-  Release; dev and older releases opt out explicitly, so a dev image is never
-  shown as latest.
+  triggers a publish. After successful promotion, the `release` job creates a new GitHub
+  Release per published standard/dev image, carrying the full changelog,
+  immutable tag, image digest, provenance/SBOM and scan links, and attaching
+  `CHANGELOG.md`, `result.txt`, `sbom.json`, `vuln.json`, and
+  `scan-metadata.json`. Releases are immutable history: an existing release is
+  never edited or overwritten. A release is created only when Postfix, the
+  base-image digest, or the image compatibility version changed, or when the
+  run was dispatched manually; a CI-only push publishes images but creates no
+  release. Only the `release` job receives `contents: write`. Only the newest
+  standard image is marked as the repository's latest GitHub Release; dev and
+  older releases opt out explicitly, so a dev image is never shown as latest.
 - **Failure tracking** records every failed run of the CI, publish,
   upstream-audit and native arm64 validation workflows in a
   single `ci-failure` issue: the first failure opens it, later ones append a
@@ -343,7 +377,9 @@ its signed upstream source.
 Maintainers can also request an explicit registry rollback by dispatching
 `publish.yml` with `rollback: true`, `rollback_digest` (a `sha256:...` target
 already present in the registry), `rollback_aliases` (a comma-separated list of
-mutable aliases), and `rollback_approval` set to the literal `ROLLBACK`. Rollback
+mutable aliases), `rollback_approval` set to the literal `ROLLBACK`, and
+optionally `rollback_repository` (`jenserat/docker-postfix` by default, or
+`jenserat/docker-postfix-dev`). Rollback
 is accepted only from a non-dry-run `workflow_dispatch` on `refs/heads/main` at
 the current main head; off-main, dry-run, and partial-input dispatches are
 refused rather than silently turning into a build. It moves only the named

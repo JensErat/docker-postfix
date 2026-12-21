@@ -56,25 +56,6 @@ def input_value(step: str, name: str) -> str:
     return match.group(1).strip() if match else ""
 
 
-def release_update_create_branches(release: str) -> tuple[str, str]:
-    """Split the release shell `if gh release view ...; then ... else ... fi`."""
-    step = next(
-        (item for item in steps(release) if "Create or update GitHub Release" in item),
-        None,
-    )
-    require(step is not None, "release job must create or update GitHub Releases")
-    run = step.split("run: |", 1)[1]
-    if_at = run.index("if gh release view")
-    then_at = run.index("then\n", if_at) + len("then\n")
-    else_marker = "\n          else\n"
-    fi_marker = "\n          fi"
-    else_at = run.index(else_marker, then_at)
-    fi_at = run.index(fi_marker, else_at + len(else_marker))
-    update_branch = run[then_at:else_at]
-    create_branch = run[else_at + len(else_marker) : fi_at]
-    return update_branch, create_branch
-
-
 def check_workflow(workflow: str) -> None:
     attest = job_block(workflow, "attest")
     attest_steps = steps(attest)
@@ -150,7 +131,7 @@ def check_workflow(workflow: str) -> None:
 
     attest_step = attest_steps[attest_positions[0]]
     require(
-        input_value(attest_step, "subject-name") == "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}",
+        input_value(attest_step, "subject-name") == "${{ env.REGISTRY }}/${{ matrix.repository }}",
         "attestation subject name must be the bare repository without a tag",
     )
     require(
@@ -202,12 +183,13 @@ def check_workflow(workflow: str) -> None:
         "${{ always() && needs.prepare.result == 'success' && "
         "needs.prepare.outputs.operation == 'promote' && "
         "needs.prepare.outputs.dry_run != 'true' && "
+        "needs.prepare.outputs.release == 'true' && "
         "needs.build.result == 'success' && needs.attest.result == 'success' && "
         "needs.promote.result == 'success' && github.ref == 'refs/heads/main' }}"
     )
     require(
         normalized_release_condition == expected_release_condition,
-        "GitHub Releases must require successful matrix, attestation, promotion, and non-dry-run main",
+        "GitHub Releases must require a release-worthy change plus successful matrix, attestation, promotion, and non-dry-run main",
     )
     require(
         "    permissions:\n      contents: write\n" in release,
@@ -236,8 +218,12 @@ def check_workflow(workflow: str) -> None:
     )
     require("GH_TOKEN: ${{ github.token }}" in release, "release job must authenticate GitHub CLI")
     require("python3 scripts/release-notes.py" in release, "release job must generate notes from CHANGELOG.md")
+    require(
+        "REPOSITORY: ${{ env.REGISTRY }}/${{ matrix.repository }}" in release,
+        "release notes must describe the per-flavor product repository",
+    )
     release_step_def = next(
-        (item for item in steps(release) if "Create or update GitHub Release" in item),
+        (item for item in steps(release) if "Create GitHub Release" in item),
         None,
     )
     require(release_step_def is not None, "release job must define a GitHub Release step")
@@ -255,23 +241,63 @@ def check_workflow(workflow: str) -> None:
         'latest_flag="--latest=false"' in release_run,
         "dev and older releases must not be marked latest",
     )
+    require('"$latest_flag"' in release_run, "release create must pass the derived latest flag")
 
-    update_branch, create_branch = release_update_create_branches(release)
-    require("gh release edit" in update_branch, "existing-release branch must update release notes")
-    require("gh release upload" in update_branch, "existing-release branch must upload release assets")
-    require("--clobber" in update_branch, "existing-release branch must replace assets with --clobber")
-    require("gh release create" in create_branch, "new-release branch must create GitHub Releases")
+    # Releases are immutable history: every run creates a new, unique one.
+    require("gh release create" in release_run, "release job must create GitHub Releases")
+    for forbidden in ("gh release edit", "gh release upload", "--clobber"):
+        require(forbidden not in release_run, f"GitHub Releases are immutable; found {forbidden!r}")
     require(
-        '"$latest_flag"' in update_branch and "--latest" not in update_branch,
-        "existing-release update must pass the derived latest flag, not a hardcoded value",
+        "unique=$(jq -er '.unique' \"$RUNNER_TEMP/digest/digest.json\")" in release_run,
+        "release tag must come from the tested immutable image tag",
     )
+    require('release_tag="v${unique}"' in release_run, "release tag must be unique per build")
     require(
-        '"$latest_flag"' in create_branch and "--latest" not in create_branch,
-        "new-release create must pass the derived latest flag, not a hardcoded value",
+        'release_tag="${release_tag}-dev"' in release_run,
+        "dev release tags must not collide with standard release tags",
     )
     for asset in RELEASE_ASSETS:
-        require(asset in update_branch, f"existing-release branch must attach {asset}")
-        require(asset in create_branch, f"new-release branch must attach {asset}")
+        require(asset in release_run, f"GitHub Releases must attach {asset}")
+
+    release_gate = next(
+        (item for item in steps(prepare) if "Decide whether this run creates GitHub Releases" in item),
+        None,
+    )
+    require(release_gate is not None, "publish must decide whether a run creates GitHub Releases")
+    require(
+        '"$EVENT_NAME" = "workflow_dispatch"' in release_gate,
+        "manual dispatches must create GitHub Releases",
+    )
+    require(
+        'versions/postfix.json' in release_gate,
+        "release gate must detect Postfix changes",
+    )
+    require(
+        'ARG BASE_IMAGE' in release_gate,
+        "release gate must detect base-image changes",
+    )
+    require(
+        'versions/image.json' in release_gate,
+        "release gate must detect image compatibility changes",
+    )
+
+    for job_name in ("build", "attest", "release"):
+        block = job_block(workflow, job_name)
+        require(
+            "${{ matrix.repository }}" in block,
+            f"{job_name} must use the per-flavor matrix repository",
+        )
+        require(
+            "env.IMAGE_NAME" not in block,
+            f"{job_name} must not use the single global image name",
+        )
+
+    promote = job_block(workflow, "promote")
+    require(
+        'for repository in "$REGISTRY/$IMAGE_NAME" "$REGISTRY/$IMAGE_NAME-dev"; do' in promote,
+        "promotion must cover both product repositories",
+    )
+    require('--repository "$repository"' in promote, "promotion must pass each product repository")
 
 
 def expect_mutation_failure(workflow: str, name: str, expected_error: str) -> None:
@@ -309,7 +335,7 @@ def self_test(workflow: str) -> None:
 
     release = job_block(workflow, "release")
     release_step_def = next(
-        (item for item in steps(release) if "Create or update GitHub Release" in item),
+        (item for item in steps(release) if "Create GitHub Release" in item),
         None,
     )
     require(release_step_def is not None, "self-test release step missing")
@@ -358,28 +384,6 @@ def self_test(workflow: str) -> None:
         "current run attempt's scan artifact",
     )
 
-    update_branch, create_branch = release_update_create_branches(release)
-    expect_mutation_failure(
-        workflow.replace(update_branch, "", 1),
-        "emptied update path",
-        "existing-release branch",
-    )
-
-    asset = "$scan_dir/scan-metadata.json"
-    require(asset in update_branch, "update-branch asset mutation did not apply")
-    expect_mutation_failure(
-        workflow.replace(update_branch, update_branch.replace(asset, "", 1), 1),
-        "existing-release branch missing scan-metadata.json",
-        "existing-release branch must attach scan-metadata.json",
-    )
-
-    require(asset in create_branch, "create-branch asset mutation did not apply")
-    expect_mutation_failure(
-        workflow.replace(create_branch, create_branch.replace(asset, "", 1), 1),
-        "new-release branch missing scan-metadata.json",
-        "new-release branch must attach scan-metadata.json",
-    )
-
     latest_env = "          LATEST: ${{ matrix.latest }}\n"
     require(latest_env in release_step_def, "LATEST env mutation did not apply")
     expect_mutation_failure(
@@ -418,16 +422,58 @@ def self_test(workflow: str) -> None:
         "dev and older releases must not be marked latest",
     )
 
+    asset = "$scan_dir/scan-metadata.json"
+    require(asset in release_step_def, "release asset mutation did not apply")
     expect_mutation_failure(
-        workflow.replace(update_branch, update_branch.replace('"$latest_flag"', "", 1), 1),
-        "existing-release update missing latest flag",
-        "existing-release update must pass the derived latest flag",
+        workflow.replace(release_step_def, release_step_def.replace(asset, "", 1), 1),
+        "release missing scan-metadata.json",
+        "must attach scan-metadata.json",
     )
 
+    require("gh release create" in release_step_def, "create-only mutation did not apply")
+    with_edit = release_step_def + "\n          gh release edit v0"
     expect_mutation_failure(
-        workflow.replace(create_branch, create_branch.replace('"$latest_flag"', "", 1), 1),
-        "new-release create missing latest flag",
-        "new-release create must pass the derived latest flag",
+        workflow.replace(release_step_def, with_edit, 1),
+        "release update reintroduced",
+        "immutable",
+    )
+
+    unique_tag = 'release_tag="v${unique}"'
+    require(unique_tag in release_step_def, "unique release tag mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(
+            release_step_def,
+            release_step_def.replace(unique_tag, 'release_tag="v${VERSION}"', 1),
+            1,
+        ),
+        "release tag lost its uniqueness",
+        "unique per build",
+    )
+
+    gate_image = 'git diff --quiet "$base" HEAD -- versions/image.json'
+    prepare = job_block(workflow, "prepare")
+    require(gate_image in prepare, "release gate image mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(prepare, prepare.replace(gate_image, "true", 1), 1),
+        "compatibility release gate removed",
+        "image compatibility changes",
+    )
+
+    gate_release = "needs.prepare.outputs.release == 'true' &&"
+    require(gate_release in release, "release gate condition mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(release, release.replace(gate_release, "true &&", 1), 1),
+        "release-worthy gate removed",
+        "release-worthy",
+    )
+
+    build = job_block(workflow, "build")
+    matrix_repository = "${{ matrix.repository }}"
+    require(matrix_repository in build, "matrix repository mutation did not apply")
+    expect_mutation_failure(
+        workflow.replace(build, build.replace(matrix_repository, ""), 1),
+        "build lost the per-flavor repository",
+        "per-flavor matrix repository",
     )
 
     prepare = job_block(workflow, "prepare")

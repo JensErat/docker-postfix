@@ -41,14 +41,20 @@ promotion creates or updates the release.
   for evidence runs against throwaway branches. Dry-run mode, permissions, the
   read-only App token plumbing, and the post-upgrade command allowlist stay
   hard-coded and contract-tested.
-
-### Added
-
 - E2E startup failures now write a forensic bundle (full `docker inspect`,
   timestamped logs, filesystem diff, bind-mount contents, Docker events, host
   listener and disk state) to `E2E_DIAGNOSTICS_DIR`, uploaded as a 30-day CI
   artifact. The hardened restart smoke uses its own host port and clears a
   stale `master.pid` after the verified stop.
+- The composite image version
+  `<postfix>_<image-compatibility>_<debian-point-release>_<git-short-sha>`
+  is the immutable Docker tag and the `org.opencontainers.image.version` label.
+- `versions/image.json` records the human-owned image compatibility version;
+  it is never changed by Renovate.
+- The dev flavor is published as the separate
+  `ghcr.io/jenserat/docker-postfix-dev` product package.
+- `docs/using-with-renovate.md` documents how consumer repositories update the
+  images with Renovate regex versioning.
 
 ### Changed
 
@@ -65,6 +71,11 @@ promotion creates or updates the release.
   bump is gated directly by `ci-success`.
 - `tests/fetch-postfix.sh` replaces the workflow-specific checksum test and
   exercises the real source-fetch script with generated keys and a curl shim.
+- Alias promotion runs once per product package, and rollback can target the
+  dev package through `rollback_repository`.
+- GitHub Releases are create-only: an existing release is never edited or
+  overwritten. A release is created only when Postfix, the base-image digest,
+  or the image compatibility version changed, or on manual dispatch.
 
 ### Fixed
 
