@@ -12,7 +12,6 @@ on:
       - CI
       - Publish images
       - Upstream support audit
-      - Renovate checksum
       - Native arm64 validation
     types: [completed]
 

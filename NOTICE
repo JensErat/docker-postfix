@@ -18,6 +18,6 @@ Upstream source availability:
 Build recipes and configuration for these images are available at:
   https://github.com/JensErat/docker-postfix
 
-Exact source tarball URLs and SHA-256 digests are recorded in
+Exact source tarball URLs are recorded in
 versions/postfix.json. The corresponding detached GPG signatures are verified
 during every build using the pinned public key in keys/wietse.gpg.

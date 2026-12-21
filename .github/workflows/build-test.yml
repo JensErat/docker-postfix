@@ -62,7 +62,7 @@ jobs:
       - name: Test flavor-to-target mapping
         run: python3 .github/scripts/matrix.py --self-test
       - name: Exercise source verification without credentials
-        run: sh tests/verify-postfix-upgrade.sh
+        run: sh tests/fetch-postfix.sh
       - name: Generate matrix
         id: matrix
         env:
@@ -97,7 +97,6 @@ jobs:
       - name: Build image for this matrix version
         env:
           VERSION: ${{ matrix.version }}
-          SHA256: ${{ matrix.sha256 }}
           IMAGE: ${{ matrix.image }}
           TARGET: ${{ matrix.target }}
           MIRROR: ${{ needs.prepare.outputs.source_mirror }}
@@ -119,7 +118,6 @@ jobs:
             --target "$TARGET" \
             --build-arg BASE_IMAGE="$base_image" \
             --build-arg POSTFIX_VERSION="$VERSION" \
-            --build-arg POSTFIX_SHA256="$SHA256" \
             --build-arg POSTFIX_MIRROR="$MIRROR" \
             --build-arg POSTFIX_KEY_FILE="$KEY_FILE" \
             --build-arg POSTFIX_FINGERPRINT="$FINGERPRINT" \

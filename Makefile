@@ -3,7 +3,6 @@ MANIFEST := python3 scripts/manifest.py
 TAGS := python3 scripts/tags.py
 FIRST_TAG := python3 -c 'import json,sys; print(json.load(sys.stdin)[0])'
 VERSION := $(shell $(MANIFEST) latest-version)
-SHA256 := $(shell $(MANIFEST) latest-sha256)
 MIRROR := $(shell $(MANIFEST) source-base-url)
 KEY_FILE := $(shell $(MANIFEST) source-gpg-key)
 FINGERPRINT := $(shell $(MANIFEST) source-gpg-fingerprint)
@@ -16,10 +15,10 @@ IMAGE_PREFIX ?= jenserat/postfix
 RUN_NUMBER ?= 1
 RUN_ATTEMPT ?= 1
 
-# Emits one line per supported release: <version> <branch> <sha256>.
+# Emits one line per supported release: <version> <branch>.
 # Keep this as a command, not a $(shell ...) result: make collapses newlines
 # in shell output, which would merge every release into a single line.
-MATRIX_CMD = $(MANIFEST) list-supported | python3 -c 'import json,sys; print("\n".join("{} {} {}".format(r["version"], r["branch"], r["sha256"]) for r in json.load(sys.stdin)))'
+MATRIX_CMD = $(MANIFEST) list-supported | python3 -c 'import json,sys; print("\n".join("{} {}".format(r["version"], r["branch"]) for r in json.load(sys.stdin)))'
 
 .PHONY: all check build e2e e2e-cancellation e2e-tls scan test build-all e2e-all clean
 
@@ -57,7 +56,7 @@ check:
 		tests/e2e.sh \
 		tests/e2e-tls.sh \
 		tests/e2e-proc-parse-self-test.sh \
-		tests/verify-postfix-upgrade.sh; do \
+		tests/fetch-postfix.sh; do \
 		sh -n "$$script"; \
 	done
 	sh tests/e2e-proc-parse-self-test.sh
@@ -86,7 +85,6 @@ build:
 		--platform "$(PLATFORM)" \
 		--build-arg BASE_IMAGE="$(BASE_IMAGE)" \
 		--build-arg POSTFIX_VERSION="$(VERSION)" \
-		--build-arg POSTFIX_SHA256="$(SHA256)" \
 		--build-arg POSTFIX_MIRROR="$(MIRROR)" \
 		--build-arg POSTFIX_KEY_FILE="$(KEY_FILE)" \
 		--build-arg POSTFIX_FINGERPRINT="$(FINGERPRINT)" \
@@ -114,7 +112,7 @@ build-all:
 	@set -eu; \
 	matrix=$$($(MATRIX_CMD)); \
 	[ -n "$$matrix" ] || { echo "empty or failed supported-version matrix" >&2; exit 1; }; \
-	printf '%s\n' "$$matrix" | while read -r version branch sha256; do \
+	printf '%s\n' "$$matrix" | while read -r version branch; do \
 		[ -n "$$version" ] || continue; \
 		standard_tag=$$($(TAGS) --version "$$version" --flavor standard --branch "$$branch" \
 			--run-number $(RUN_NUMBER) --run-attempt $(RUN_ATTEMPT) | $(FIRST_TAG)); \
@@ -125,7 +123,6 @@ build-all:
 			--platform "$(PLATFORM)" \
 			--build-arg BASE_IMAGE="$(BASE_IMAGE)" \
 			--build-arg POSTFIX_VERSION="$$version" \
-			--build-arg POSTFIX_SHA256="$$sha256" \
 			--build-arg POSTFIX_MIRROR="$(MIRROR)" \
 			--build-arg POSTFIX_KEY_FILE="$(KEY_FILE)" \
 			--build-arg POSTFIX_FINGERPRINT="$(FINGERPRINT)" \
@@ -137,7 +134,6 @@ build-all:
 			--platform "$(PLATFORM)" \
 			--build-arg BASE_IMAGE="$(BASE_IMAGE)" \
 			--build-arg POSTFIX_VERSION="$$version" \
-			--build-arg POSTFIX_SHA256="$$sha256" \
 			--build-arg POSTFIX_MIRROR="$(MIRROR)" \
 			--build-arg POSTFIX_KEY_FILE="$(KEY_FILE)" \
 			--build-arg POSTFIX_FINGERPRINT="$(FINGERPRINT)" \
@@ -152,7 +148,7 @@ e2e-all: build-all
 	@set -eu; \
 	matrix=$$($(MATRIX_CMD)); \
 	[ -n "$$matrix" ] || { echo "empty or failed supported-version matrix" >&2; exit 1; }; \
-	printf '%s\n' "$$matrix" | while read -r version branch sha256; do \
+	printf '%s\n' "$$matrix" | while read -r version branch; do \
 		[ -n "$$version" ] || continue; \
 		standard_tag=$$($(TAGS) --version "$$version" --flavor standard --branch "$$branch" \
 			--run-number $(RUN_NUMBER) --run-attempt $(RUN_ATTEMPT) | $(FIRST_TAG)); \

@@ -22,8 +22,9 @@ promotion creates or updates the release.
   needs a `postfix-update` table. The marked blocks are validated by
   `python3 scripts/check-changelog.py`, which `make check` runs.
 - A `version-bump` block must record the exact old version, new version, direct
-  upstream tarball URL, tarball SHA-256, official upstream announcement, and an
-  explicit `yes`/`no` security-relevant marking with a summary.
+  upstream tarball URL, official upstream announcement, and an explicit
+  `yes`/`no` security-relevant marking with a summary. The `SHA-256` field is
+  optional and deprecated: the build verifies the upstream signature instead.
 - CI compares the manifest with the pull-request base. Changing a Postfix
   version without the matching bump block fails `make check`.
 - The publish workflow validates the changelog against the parent commit before
@@ -43,10 +44,21 @@ promotion creates or updates the release.
   read-only App token plumbing, and the post-upgrade command allowlist stay
   hard-coded and contract-tested.
 
+### Changed
+
+- Postfix source integrity is now verified by the pinned upstream GPG signer at
+  build time. The `renovate-checksum` workflow, the `POSTFIX_SHA256` build
+  argument, and the manifest checksum field were removed, so a Renovate version
+  bump is gated directly by `ci-success`.
+- `tests/fetch-postfix.sh` replaces the workflow-specific checksum test and
+  exercises the real source-fetch script with generated keys and a curl shim.
+
 ### Fixed
 
 - GitHub Releases now derive the `latest` marker from the publish matrix, so
   only the newest standard image is marked latest and dev releases never are.
+- The changelog rejects a Postfix downgrade instead of accepting any version
+  change.
 
 ### Postfix updates
 

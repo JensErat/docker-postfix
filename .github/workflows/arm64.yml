@@ -167,7 +167,6 @@ jobs:
           build-args: |
             BASE_IMAGE=${{ needs.prepare.outputs.base_image }}
             POSTFIX_VERSION=${{ matrix.version }}
-            POSTFIX_SHA256=${{ matrix.sha256 }}
             POSTFIX_MIRROR=${{ needs.prepare.outputs.source_mirror }}
             POSTFIX_KEY_FILE=${{ needs.prepare.outputs.source_key_file }}
             POSTFIX_FINGERPRINT=${{ needs.prepare.outputs.source_fingerprint }}

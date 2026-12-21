@@ -39,7 +39,6 @@ def build_matrix(run_number: int, run_attempt: int, repository: str) -> dict:
             entry = {
                 "version": release["version"],
                 "branch": release["branch"],
-                "sha256": release["sha256"],
                 "flavor": flavor,
                 "target": target,
                 "latest": flavor == "standard" and release["version"] == newest_version,

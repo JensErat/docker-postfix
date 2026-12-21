@@ -15,7 +15,6 @@ ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = ROOT / "versions" / "postfix.json"
 VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$", re.ASCII)
 FINGERPRINT_RE = re.compile(r"^[0-9A-F]{40}$")
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def load() -> dict:
@@ -123,9 +122,6 @@ def validate(data: dict) -> None:
         require_type(release.get("branch"), str, "release.branch")
         if release["branch"] != branch:
             raise ValueError(f"branch does not match version: {version}")
-        require_type(release.get("sha256"), str, "release.sha256")
-        if not SHA256_RE.fullmatch(release["sha256"]):
-            raise ValueError(f"invalid sha256: {version}")
         require_type(release.get("supported"), bool, "release.supported")
         if version in seen:
             raise ValueError(f"duplicate version: {version}")
@@ -167,7 +163,6 @@ def self_test() -> None:
         {**valid, "source": {**valid["source"], "baseUrl": "https://example.test:/base"}},
         {**valid, "source": {**valid["source"], "gpgFingerprint": "0" * 40}},
         {**valid, "source": {**valid["source"], "gpgKey": "../etc/passwd"}},
-        {**valid, "releases": [{**valid["releases"][0], "sha256": "0" * 63}]},
         {**valid, "releases": [{**valid["releases"][0], "supported": "false"}]},
     ]
     for bad in bad_cases:
@@ -189,7 +184,6 @@ def main() -> int:
             "list-supported",
             "latest",
             "latest-version",
-            "latest-sha256",
             "source-base-url",
             "source-gpg-key",
             "source-gpg-fingerprint",
@@ -208,8 +202,6 @@ def main() -> int:
         print(json.dumps(latest(data), indent=2))
     elif args.command == "latest-version":
         print(latest(data)["version"])
-    elif args.command == "latest-sha256":
-        print(latest(data)["sha256"])
     elif args.command == "source-base-url":
         print(data["source"]["baseUrl"].rstrip("/"))
     elif args.command == "source-gpg-key":

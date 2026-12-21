@@ -36,11 +36,13 @@ REQUIRED_FIELDS = {
     "Old version",
     "New version",
     "Upstream source",
-    "SHA-256",
     "Upstream announcement",
     "Security-relevant",
     "Security summary",
 }
+# Deprecated: the manifest no longer pins source checksums. Historical entries
+# may still carry the field, and it is format-checked when present.
+OPTIONAL_FIELDS = {"SHA-256"}
 
 
 class GitManifestUnavailable(ValueError):
@@ -122,7 +124,7 @@ def parse_updates(text: str, problems: list[str]) -> list[PostfixUpdate]:
             continue
 
         missing = sorted(REQUIRED_FIELDS - fields.keys())
-        extra = sorted(fields.keys() - REQUIRED_FIELDS)
+        extra = sorted(fields.keys() - REQUIRED_FIELDS - OPTIONAL_FIELDS)
         if missing:
             problems.append(f"{CHANGELOG}: Postfix update {number} is missing fields: {', '.join(missing)}")
         if extra:
@@ -136,7 +138,7 @@ def parse_updates(text: str, problems: list[str]) -> list[PostfixUpdate]:
             old_version=fields["Old version"],
             new_version=fields["New version"],
             source_url=fields["Upstream source"],
-            sha256=fields["SHA-256"],
+            sha256=fields.get("SHA-256", ""),
             announcement_url=fields["Upstream announcement"],
             security_relevant=fields["Security-relevant"],
             security_summary=fields["Security summary"],
@@ -165,8 +167,11 @@ def parse_updates(text: str, problems: list[str]) -> list[PostfixUpdate]:
             problems.append(f"{label}: upstream source must be a direct HTTPS URL without query or fragment")
         elif not source.path.endswith(f"/postfix-{update.new_version}.tar.gz"):
             problems.append(f"{label}: upstream source filename does not match new version {update.new_version}")
-        if not SHA256_RE.fullmatch(update.sha256):
+        if update.sha256 and not SHA256_RE.fullmatch(update.sha256):
             problems.append(f"{label}: invalid SHA-256 {update.sha256!r}")
+        if update.change == "version-bump" and VERSION_RE.fullmatch(update.old_version) and VERSION_RE.fullmatch(update.new_version):
+            if tuple(map(int, update.new_version.split("."))) <= tuple(map(int, update.old_version.split("."))):
+                problems.append(f"{label}: new version must be greater than old version")
 
         announcement = urllib.parse.urlparse(update.announcement_url)
         if (
@@ -243,8 +248,6 @@ def verify(
                 f"{CHANGELOG}: {branch} {version} source URL is {update.source_url!r}, "
                 f"manifest requires {expected_source!r}"
             )
-        if update.sha256 != release.get("sha256"):
-            problems.append(f"{CHANGELOG}: {branch} {version} SHA-256 does not match the manifest")
 
     for branch in sorted(current.keys() & base.keys()):
         old_version = base[branch]["version"]
@@ -494,6 +497,11 @@ def self_test() -> None:
         assert any("source URL" in problem for problem in verify(root, current, base, entry(source_url="https://example.test/postfix.tar.gz")))
         assert any("security-relevant must be" in problem for problem in verify(root, current, base, entry(security="maybe")))
         assert any("security summary must not be empty" in problem for problem in verify(root, current, base, entry(summary="")))
+        assert verify(root, current, base, entry().replace(f"| SHA-256 | `{'b' * 64}` |\n", "")) == []
+        assert any(
+            "greater than old version" in problem
+            for problem in verify(root, current, base, entry(old="3.11.10", new="3.11.9"))
+        )
         assert any("missing fields" in problem for problem in verify(root, current, base, entry().replace("| Old version | `3.11.8` |\n", "")))
         assert any(
             "duplicate Postfix update" in problem

@@ -25,16 +25,15 @@ builds and tests. See `docs/platforms.md` for the remaining acceptance gates.
 ## Repository map
 
 - `Dockerfile` — multi-stage source build and runtime image
-- `versions/postfix.json` — supported releases, checksums, and signer metadata
+- `versions/postfix.json` — supported releases and signer metadata
 - `keys/wietse.gpg` — pinned upstream signing key
 - `scripts/manifest.py` — manifest reader/validator and build-matrix source
 - `scripts/tags.py` — SemVer-compatible tag generator
 - `scripts/fetch-postfix.sh` — HTTPS-only signed source downloader
 - `.github/scripts/flavor_targets.py` — shared CI/publishing flavor-target map
-- `.github/workflows/renovate-checksum.yml` — CI-owned Postfix checksum verification
 - `renovate.json` — root Renovate configuration for the central instance
-- `tests/verify-postfix-upgrade.sh` — no-token GPG/checksum fail-closed test
-- `docs/renovate.md` — Renovate configuration, checksum workflow, and live-update gates
+- `tests/fetch-postfix.sh` — no-token GPG fail-closed source-fetch test
+- `docs/renovate.md` — Renovate configuration and live-update gates
 - `scripts/docker-entrypoint.sh` — foreground runtime entrypoint
 - `scripts/scan.sh` / `scripts/scan.py` — SBOM + report-only vulnerability scanner
 - `scripts/release-notes.py` — GitHub Release notes from `CHANGELOG.md` + image digest
@@ -51,25 +50,24 @@ builds and tests. See `docs/platforms.md` for the remaining acceptance gates.
 Do not change these interfaces without updating tests and documentation:
 
 - `python3 scripts/manifest.py latest-version`
-- `python3 scripts/manifest.py latest-sha256`
 - `python3 scripts/tags.py --version ... --flavor ... --branch ... --run-number ... --run-attempt ... [--mode build|all]`
 - `tests/e2e.sh <image-ref>`
-- `sh tests/verify-postfix-upgrade.sh` (no token or network required)
-- Docker build arguments `BASE_IMAGE`, `POSTFIX_VERSION`, and `POSTFIX_SHA256`
+- `sh tests/fetch-postfix.sh` (no token or network required)
+- Docker build arguments `BASE_IMAGE` and `POSTFIX_VERSION`
 - Make targets `check`, `build`, `e2e`, `e2e-cancellation`, `e2e-tls`, `scan`, and `test`
 
 ## Change rules
 
 - Use Conventional Commits, for example `feat(build): add Postfix 3.10` or `fix(runtime): preserve queue permissions`.
 - Keep one owner per write-critical file. Do not concurrently edit `Dockerfile`, `Makefile`, or workflow files in different agents.
-- Update source versions through `versions/postfix.json`; never hand-edit checksums without verifying the upstream signature.
-- Keep GPG and SHA-256 verification fail-closed. Source downloads and redirects
+- Update source versions through `versions/postfix.json`; the build verifies the upstream GPG signature against the pinned signer.
+- Keep GPG signature verification fail-closed. Source downloads and redirects
   must remain HTTPS-only; bind signature checks to the signer's `VALIDSIG`
   fingerprint, not merely to a key present in the keyring.
 - Renovate runs from the organization's central instance: keep its
-  configuration in the root `renovate.json`, never add post-upgrade commands
-  (checksum updates run in `.github/workflows/renovate-checksum.yml`), and do
-  not rely on automerge before `ci-success` is required on the target branch.
+  configuration in the root `renovate.json` and never add post-upgrade
+  commands. Automerge is limited to low-risk updates because `ci-success` is a
+  required check; major/minor and support-policy changes need manual review.
   See `docs/renovate.md` for the live-update safety gates.
 - Publishing scans must use pinned Trivy against the exact pushed digest and
   verify the report target against that digest. Missing scanners,
