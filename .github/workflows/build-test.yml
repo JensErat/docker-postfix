@@ -127,8 +127,17 @@ jobs:
         env:
           VERSION: ${{ matrix.version }}
           IMAGE: ${{ matrix.image }}
+          E2E_DIAGNOSTICS_DIR: ${{ runner.temp }}/e2e-diagnostics
         run: |
           reported=$(docker run --rm "$IMAGE" postconf mail_version | awk '{print $NF}')
           echo "reported postfix version: $reported (expected $VERSION)"
           [ "$reported" = "$VERSION" ]
           sh scripts/e2e-for-version.sh "$VERSION" "$IMAGE"
+      - name: Upload E2E diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-diagnostics-${{ inputs.flavor }}-${{ matrix.version }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/e2e-diagnostics
+          if-no-files-found: warn
+          retention-days: 30

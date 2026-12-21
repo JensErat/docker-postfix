@@ -27,6 +27,7 @@ persist_smtp_port=${PERSIST_SMTP_PORT:-2543}
 bad_smtp_port=${BAD_CONFIG_SMTP_PORT:-2548}
 stop_delivery_sink_port=${STOP_DELIVERY_SINK_PORT:-2549}
 stop_delivery_smtp_port=${STOP_DELIVERY_SMTP_PORT:-2550}
+restart_smtp_port=${RESTART_SMTP_PORT:-2551}
 
 # Minimal capability set determined empirically against this image (see
 # tests/README.md). Each was proven necessary: dropping any one prevents
@@ -173,10 +174,53 @@ start_sink() {
     wait_for_sink "$sink_container" "$sink_token"
 }
 
+capture_diagnostics() {
+    # capture_diagnostics <container-name> <phase-label>
+    # Preserve forensic state before cleanup removes the container and workdir.
+    diag_container=$1
+    diag_phase=$(printf '%s' "$2" | tr ' ' '-')
+    diag_root=${E2E_DIAGNOSTICS_DIR:-${TMPDIR:-/tmp}/postfix-e2e-diagnostics}
+    diag_bundle=$diag_root/$(date -u +%Y%m%dT%H%M%SZ)-$diag_phase
+    mkdir -p "$diag_bundle/mounts"
+    {
+        echo "phase: $2"
+        echo "container: $diag_container"
+        echo "image: $image"
+        echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        uname -a
+        docker version
+    } > "$diag_bundle/summary.txt" 2>&1 || true
+    docker inspect "$diag_container" > "$diag_bundle/inspect.json" 2>&1 || true
+    docker logs --timestamps "$diag_container" > "$diag_bundle/logs.txt" 2>&1 || true
+    docker diff "$diag_container" > "$diag_bundle/diff.txt" 2>&1 || true
+    docker ps -a --no-trunc > "$diag_bundle/ps.txt" 2>&1 || true
+    ss -lntp > "$diag_bundle/listen.txt" 2>&1 || true
+    df -h > "$diag_bundle/df.txt" 2>&1 || true
+    docker cp "$diag_container:/var/spool/postfix/pid" "$diag_bundle/queue-pid" >/dev/null 2>&1 || true
+    docker inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{"\n"}}{{end}}{{end}}' \
+        "$diag_container" 2>/dev/null |
+        while IFS= read -r diag_source; do
+            if [ -z "$diag_source" ] || [ ! -e "$diag_source" ]; then
+                continue
+            fi
+            diag_name=$(printf '%s' "$diag_source" | tr '/' '_')
+            {
+                ls -la "$diag_source"
+                find "$diag_source" -maxdepth 2 -ls
+            } > "$diag_bundle/mounts/$diag_name.txt" 2>&1 || true
+        done
+    diag_since=$(docker inspect --format '{{.Created}}' "$diag_container" 2>/dev/null || true)
+    if [ -n "$diag_since" ]; then
+        docker events --since "$diag_since" --until "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --filter "container=$diag_container" > "$diag_bundle/events.txt" 2>&1 || true
+    fi
+    echo "E2E diagnostics for [$2] written to $diag_bundle" >&2
+}
+
 wait_for_postfix() {
     # wait_for_postfix <container-name> <phase-label>
     # The label identifies which e2e phase a startup failure belongs to.
-    python3 - "$1" "$2" "${POSTFIX_START_TIMEOUT:-30}" <<'PY'
+    if ! python3 - "$1" "$2" "${POSTFIX_START_TIMEOUT:-30}" <<'PY'
 import subprocess
 import sys
 import time
@@ -254,6 +298,10 @@ raise SystemExit(
     % (timeout, label, container_logs())
 )
 PY
+    then
+        capture_diagnostics "$1" "$2"
+        return 1
+    fi
 }
 
 wait_for_message() {
@@ -1381,8 +1429,22 @@ stop_and_check_exit "$container"
 docker rm "$container" >/dev/null
 stop_sink
 
+# The restart smoke reuses the queue volume. After the verified stop the old
+# master is gone, so a leftover master.pid is stale; a reused PID in the fresh
+# container would otherwise make the new master abort at startup.
+restart_pid_file=$work/hard-queue/pid/master.pid
+if [ -e "$restart_pid_file" ]; then
+    echo "restart smoke: clearing stale master.pid ($(cat "$restart_pid_file" 2>/dev/null || echo unreadable))"
+    # The queue tree is container-owned; remove the stale file as root through
+    # the already-pinned helper image.
+    docker run --rm --user root --volume "$work/hard-queue:/queue" "$alpine_image" \
+        rm -f /queue/pid/master.pid >/dev/null
+fi
+
 # Restart smoke check with the same writable volumes. Persistence is proven
 # separately in section 4 with a message that was queued while the sink was down.
+# It uses its own host port so a lingering binding from the previous container
+# cannot affect startup.
 # shellcheck disable=SC2086
 docker run --detach \
     --name "$container" \
@@ -1391,12 +1453,13 @@ docker run --detach \
     --tmpfs /tmp \
     --security-opt no-new-privileges:true \
     $hardened_caps \
-    --publish "127.0.0.1:$hard_smtp_port:25" \
+    --publish "127.0.0.1:$restart_smtp_port:25" \
     --add-host host.docker.internal:host-gateway \
     --volume "$work/hard-config/main.cf:/etc/postfix/main.cf:ro" \
     --volume "$work/hard-queue:/var/spool/postfix" \
     --volume "$work/hard-data:/var/lib/postfix" \
     "$image" >/dev/null
+echo "restart smoke: port=$restart_smtp_port container=$(docker inspect --format '{{.Id}}' "$container" | cut -c1-12) started=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 wait_for_postfix "$container" "hardened restart smoke"
 docker exec "$container" postqueue -p | grep -q "Mail queue is empty"
 stop_and_check_exit "$container"
