@@ -3,7 +3,7 @@
 # requested target platform for both stages. Do not switch these stages to
 # BUILDPLATFORM: Postfix and its runtime libraries must be built and packaged
 # for the same target architecture.
-ARG BASE_IMAGE=debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+ARG BASE_IMAGE=debian:13.8-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 FROM ${BASE_IMAGE} AS build
 

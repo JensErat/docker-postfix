@@ -13,28 +13,28 @@ ready; native acceptance and release integration are still gated.
 
 ## Pinned base image
 
-The `BASE_IMAGE` value in the [`Makefile`](../Makefile) and the default in the
-[`Dockerfile`](../Dockerfile) is an OCI **index** digest, not an
+The `BASE_IMAGE` pin in the [`Dockerfile`](../Dockerfile) (which the
+[`Makefile`](../Makefile) reads) is an OCI **index** digest, not an
 architecture-specific manifest digest:
 
 ```text
-debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+debian:13.8-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 ```
 
-Registry inspection on 2026-11-30 confirmed:
+Registry inspection on 2026-12-21 confirmed:
 
 | Property | Value |
 | --- | --- |
 | Media type | `application/vnd.oci.image.index.v1+json` |
-| Index digest | `sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0` |
-| `linux/amd64` manifest | `sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d` |
-| `linux/arm64/v8` manifest | `sha256:65d15c0ac2dd6639a130a05ffaf36b9d60697ef8d07125d79aecaaa9871bc97b` |
+| Index digest | `sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979` |
+| `linux/amd64` manifest | `sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea` |
+| `linux/arm64/v8` manifest | `sha256:ce37a7687975666b0c8a9df65d81d466f03c8bc7296f4e1d36ecc5e4a592e0e7` |
 
 Reproduce the inspection with:
 
 ```sh
 docker buildx imagetools inspect \
-  debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+  debian:13.8-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 ```
 
 The index also contains `unknown/unknown` attestation manifests. Those are not
@@ -117,7 +117,7 @@ the following:
 
 | Gate | Required before multi-architecture publication |
 | --- | --- |
-| #4 — stable publishing | Immutable digest-first GHCR publication, attestations, full-matrix failure handling, and schedule-only no-cache rebuilds are implemented; native arm64 must still pass before multi-arch promotion. |
+| #4 — stable publishing | Immutable digest-first GHCR publication, attestations, full-matrix failure handling, and base-image updates are pinned in the Dockerfile and published on merge; native arm64 must still pass before multi-arch promotion. |
 | #19 — promotion safety | Prevent backward alias movement and provide an explicit, guarded rollback mode. |
 | #14 — report-only scanning | Scan the exact pushed digest with a pinned scanner; fail on missing tools, malformed output, and scanner-quality violations; retain CVE findings in artifacts without blocking. |
 | Native arm64 validation | Run the manual workflow successfully for every supported standard and dev image, including E2E, TLS, SBOM, and vulnerability policy. |

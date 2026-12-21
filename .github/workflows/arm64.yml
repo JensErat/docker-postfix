@@ -63,8 +63,8 @@ jobs:
         id: base
         run: |
           set -eu
-          base_image=$(sed -n 's/^BASE_IMAGE ?= //p' Makefile)
-          [ -n "$base_image" ] || { echo 'no BASE_IMAGE in Makefile' >&2; exit 1; }
+          base_image=$(sed -n 's/^ARG BASE_IMAGE=//p' Dockerfile)
+          [ -n "$base_image" ] || { echo 'no BASE_IMAGE in Dockerfile' >&2; exit 1; }
           docker buildx imagetools inspect "$base_image" \
             --format '{{json .Manifest}}' > "$RUNNER_TEMP/base-index.json"
           python3 - "$base_image" "$RUNNER_TEMP/base-index.json" <<'PY'

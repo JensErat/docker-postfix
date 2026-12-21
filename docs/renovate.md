@@ -8,7 +8,9 @@ owns credentials, scheduling, and its dry-run or live mode.
 ## Configuration
 
 `renovate.json` enables the `custom.regex`, `dockerfile`, and `github-actions`
-managers. The custom manager rewrites only the `version` field of a release in
+managers. The Debian base image is pinned by minor+patch tag and digest in
+`Dockerfile`, which is the single source the workflows read; Renovate updates
+both, and point-release or digest updates may automerge after `ci-success`. The custom manager rewrites only the `version` field of a release in
 `versions/postfix.json`; it cannot add or remove a release, change `supported`,
 or otherwise alter support policy. A branch without an explicit rule is
 fail-closed (`allowedVersions: "/^$/"`), so adding a Postfix branch is a

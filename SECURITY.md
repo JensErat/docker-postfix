@@ -20,13 +20,15 @@ project.
   GnuPG's `VALIDSIG` signer to the fingerprint
   `622C7C012254C186677469C50C0B590E80CA15A7`. A failed download, signature, or
   fingerprint check aborts the build.
-- The base image is pinned by digest in the [`Makefile`](Makefile) (`debian:13-slim`
-  at a recorded `sha256`), not by a mutable tag.
+- The base image is pinned by minor+patch tag and digest in the
+  [`Dockerfile`](Dockerfile) (`debian:13.8-slim` at a recorded `sha256`), not by
+  a mutable tag. Renovate updates both the tag and the digest, and the workflows
+  read that single pin.
 - GitHub Actions and the lint/scan containers used in CI are pinned to commit
   SHAs or image digests, and checkouts use `persist-credentials: false`.
 - Publishing validates `CHANGELOG.md` against the parent manifest before
-  building. Scheduled rebuilds disable cache without `apt-get upgrade`,
-  `apt-get dist-upgrade`, or `apt dist-upgrade`.
+  building. No `apt-get upgrade`, `apt-get dist-upgrade`, or `apt dist-upgrade`
+  is run.
 - Publishing installs Trivy `v0.76.2` through a commit-pinned setup action and
   verifies the installed version and linux/amd64 binary checksum. Live scans use
   Trivy's remote image source against the exact pushed `repository@sha256:...`
