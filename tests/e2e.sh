@@ -8,6 +8,11 @@
 # absent the dev-image phase is skipped with a clear message.
 set -eu
 
+# SIMULATION ONLY (throwaway branch): force an E2E failure to prove that a
+# failing required check blocks auto-merge. Never merge this branch.
+echo "SIMULATED E2E FAILURE: proving a red E2E blocks auto-merge" >&2
+exit 1
+
 image=${1:-jenserat/postfix:3.11.8-bootstrap}
 dev_image=${2:-${DEV_IMAGE:-}}
 dev_tools=${DEV_IMAGE_TOOLS:-postconf postfix postqueue postsuper}
